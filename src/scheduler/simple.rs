@@ -45,12 +45,18 @@ use std::collections::HashMap;
 
 use super::timeline::ResourceTimeline;
 use crate::dispatching::policy::SharedPolicy;
-use crate::dispatching::{rules, Decision, RuleEngine, RulePolicy, SchedulingContext};
+use crate::dispatching::{
+    rules, ContextFields, Decision, RuleEngine, RulePolicy, SchedulingContext, DEFAULT_EPSILON,
+};
 use crate::models::{
     transport_between, Activity, Assignment, Part, Resource, Schedule, Task, TimeOnlySpan,
     TransitionMatrixCollection,
 };
 use crate::Problem;
+
+mod proposal;
+
+use proposal::{Books, Cheap, Memo, Start};
 
 /// Safety bound for the serial-SGS fixed-point search.
 const MAX_FIXED_POINT_ITERS: usize = 10_000;
@@ -138,6 +144,14 @@ pub struct SimpleScheduler {
     transition_matrices: TransitionMatrixCollection,
     rules: Rules,
     fixed: Vec<Assignment>,
+    /// Whether an offer's start is found without placing the activity
+    /// ([`proposal`]) where that is exact. Off only in tests, as the reference the
+    /// dispatcher must agree with.
+    cheap_offers: bool,
+    /// Whether an offer's start goes on from where the last decision left it
+    /// ([`proposal`]'s `Memo`) instead of being searched again. Off only in tests, as the
+    /// reference the memories must agree with.
+    offer_memos: bool,
 }
 
 /// What decides each conflict.
@@ -149,21 +163,54 @@ enum Rules {
     Engine(RuleEngine),
     /// An engine chosen for each decision.
     Policy(SharedPolicy),
+    /// The lowest key: per task, one key for each of its activities (the one of the activity
+    /// the decision would start next counts), looked up by position. What a rule that reads
+    /// nothing of the decision but such a key decides, without the rule engine and the context.
+    Keys(Vec<Vec<f64>>),
 }
 
 impl SimpleScheduler {
+    /// The scheduler placing every offer in full, as it did before offers' starts were
+    /// found without placing: what [`schedule`](Self::schedule) must agree with.
+    #[cfg(test)]
+    fn without_cheap_offers(mut self) -> Self {
+        self.cheap_offers = false;
+        self
+    }
+
+    /// The scheduler asking each offer's start afresh at every decision, as it did before
+    /// offers remembered: what [`schedule`](Self::schedule) must agree with.
+    #[cfg(test)]
+    fn without_offer_memos(mut self) -> Self {
+        self.offer_memos = false;
+        self
+    }
+
     /// Creates a new scheduler.
     pub fn new() -> Self {
         Self {
             transition_matrices: TransitionMatrixCollection::new(),
             rules: Rules::Priority,
             fixed: Vec::new(),
+            cheap_offers: true,
+            offer_memos: true,
         }
     }
 
     /// Sets transition matrices.
     pub fn with_transition_matrices(mut self, matrices: TransitionMatrixCollection) -> Self {
         self.transition_matrices = matrices;
+        self
+    }
+
+    /// Decides each conflict by key: among the tasks that can start now, the one whose key for
+    /// the activity it would start next is lowest (`keys[task][activity]`, the tasks in the
+    /// order of the problem; scores within the rule engine's tolerance of each other are tied,
+    /// and a tie goes to the task listed first). The decision of a rule that reads nothing of
+    /// the state, without evaluating rules or building the context for them: what a search
+    /// over orders does at every decision of every schedule it tries.
+    pub(crate) fn with_decision_keys(mut self, keys: Vec<Vec<f64>>) -> Self {
+        self.rules = Rules::Keys(keys);
         self
     }
 
@@ -350,6 +397,22 @@ impl SimpleScheduler {
         // Per task: its offer, kept until a booking can change it, and the
         // resources whose booking can (`Self::read_by`).
         let mut kept: Vec<Option<(Placement, Vec<&str>)>> = vec![None; tasks.len()];
+        // Per task: the start its offer would have, found without placing the activity, kept
+        // until a booking on a resource the activity may use can change it ([`proposal`]).
+        let cheap = self.cheap_offers.then(|| Cheap::new(self, resources));
+        // Per task: what its offer's last search found, to go on from, and how many times each
+        // resource has been booked, which says whether what a search found of it still holds.
+        let mut memos: Vec<Option<Memo>> = tasks.iter().map(|_| None).collect();
+        let mut books = Books::new(resources.len());
+        // What the rules deciding read of the context: only that is built for a decision (a
+        // policy reads it itself to choose the rules, so it gets all of it).
+        let fields = match &self.rules {
+            Rules::Priority => ContextFields::NONE,
+            Rules::Engine(engine) => engine.reads(),
+            Rules::Policy(_) => ContextFields::ALL,
+            Rules::Keys(_) => ContextFields::NONE,
+        };
+        let mut quick: Vec<Option<i64>> = vec![None; tasks.len()];
         // Every activity passed so far, with when it ended — `None` for one
         // left unplaced, which its successors go on without (as the next step
         // of its own task does). An activity waits for its `predecessors`
@@ -358,10 +421,16 @@ impl SimpleScheduler {
         let mut settled: HashMap<&str, Option<i64>> = HashMap::new();
 
         loop {
-            let mut offers: Vec<(usize, Placement)> = Vec::new();
+            // Who offers, and from when: the placements themselves stay in `kept` (a decision
+            // reads only the start of each, and takes the one placement it chooses).
+            let mut offers: Vec<(usize, i64)> = Vec::new();
             for (i, task) in tasks.iter().enumerate() {
+                if let Some(start) = quick[i] {
+                    offers.push((i, start));
+                    continue;
+                }
                 if let Some((placement, _)) = &kept[i] {
-                    offers.push((i, placement.clone()));
+                    offers.push((i, placement.start_ms));
                     continue;
                 }
                 while let Some(activity) = task.activities.get(cursor[i]) {
@@ -427,6 +496,37 @@ impl SimpleScheduler {
                         cursor[i] += 1;
                         continue;
                     }
+                    if let Some(cheap) = cheap.as_ref().filter(|_| finish_floor.is_none()) {
+                        let own = own.get(activity.id.as_str());
+                        let found = if self.offer_memos {
+                            cheap.start_remembering(
+                                &mut memos[i],
+                                cursor[i],
+                                activity,
+                                own,
+                                &timelines,
+                                resources,
+                                &mut books,
+                                ready[i],
+                            )
+                        } else {
+                            cheap.start(activity, own, &timelines, resources, ready[i])
+                        };
+                        match found {
+                            Start::At(start) => {
+                                quick[i] = Some(start);
+                                offers.push((i, start));
+                                break;
+                            }
+                            Start::Never => {
+                                previous[i] = None;
+                                settled.insert(&activity.id, None);
+                                cursor[i] += 1;
+                                continue;
+                            }
+                            Start::Declined => {}
+                        }
+                    }
                     match self.place_ending_after(
                         activity,
                         task,
@@ -440,8 +540,8 @@ impl SimpleScheduler {
                     ) {
                         Some(placement) => {
                             let read = self.read_by(activity, &placement, resources);
-                            kept[i] = Some((placement.clone(), read));
-                            offers.push((i, placement));
+                            offers.push((i, placement.start_ms));
+                            kept[i] = Some((placement, read));
                             break;
                         }
                         // 충족 불가 — feasibility 검사가 RequirementUnfilled로 보고
@@ -460,16 +560,17 @@ impl SimpleScheduler {
             // Non-delay: decide at the earliest start, among what can start then.
             let now = offers
                 .iter()
-                .map(|(_, p)| p.start_ms)
+                .map(|&(_, start)| start)
                 .min()
                 .expect("offers is non-empty");
             let conflict: Vec<usize> = offers
                 .iter()
                 .enumerate()
-                .filter(|(_, (_, p))| p.start_ms == now)
+                .filter(|(_, &(_, start))| start == now)
                 .map(|(k, _)| k)
                 .collect();
             let context = decision_context(
+                fields,
                 tasks,
                 &eligible,
                 &timelines,
@@ -481,30 +582,56 @@ impl SimpleScheduler {
                 start_time_ms,
             );
             let candidates: Vec<usize> = conflict.iter().map(|&k| offers[k].0).collect();
-            let per_decision;
-            let engine = match &self.rules {
-                Rules::Priority => &by_priority,
-                Rules::Engine(engine) => engine,
-                Rules::Policy(policy) => {
-                    let waiting: Vec<usize> = offers.iter().map(|(i, _)| *i).collect();
-                    per_decision = policy.0.rules_for(&Decision {
-                        tasks,
-                        waiting: &waiting,
-                        competing: &candidates,
-                        context: &context,
-                    });
-                    &per_decision
-                }
+            let chosen = if let Rules::Keys(keys) = &self.rules {
+                lowest_key(keys, &candidates, &cursor)
+            } else {
+                let per_decision;
+                let engine = match &self.rules {
+                    Rules::Priority => &by_priority,
+                    Rules::Engine(engine) => engine,
+                    Rules::Policy(policy) => {
+                        let waiting: Vec<usize> = offers.iter().map(|(i, _)| *i).collect();
+                        per_decision = policy.0.rules_for(&Decision {
+                            tasks,
+                            waiting: &waiting,
+                            competing: &candidates,
+                            context: &context,
+                        });
+                        &per_decision
+                    }
+                    Rules::Keys(_) => unreachable!("decided by key above"),
+                };
+                engine
+                    .best_of(tasks, &candidates, &context)
+                    .expect("the conflict set is non-empty")
             };
-            let chosen = engine
-                .best_of(tasks, &candidates, &context)
-                .expect("the conflict set is non-empty");
             let k = offers
                 .iter()
                 .position(|(i, _)| *i == chosen)
                 .expect("the chosen task made an offer");
-            let (i, placement) = offers.swap_remove(k);
+            let (i, _) = offers.swap_remove(k);
             let (task, activity) = (&tasks[i], &tasks[i].activities[cursor[i]]);
+            let placement = match quick[i].take() {
+                // Its start was found without placing it: place it now, where it said.
+                Some(start) => {
+                    let placement = self
+                        .place_ending_after(
+                            activity,
+                            task,
+                            &timelines,
+                            own.get(activity.id.as_str()),
+                            &last_category,
+                            resources,
+                            ready[i],
+                            &came_from[i],
+                            None,
+                        )
+                        .expect("a start found for an offer is the start of a placement");
+                    debug_assert_eq!(placement.start_ms, start);
+                    placement
+                }
+                None => kept[i].take().expect("the chosen task made an offer").0,
+            };
 
             // The activity whole, or each of its parts.
             let pieces: Vec<(Option<Part>, &Placement)> = if placement.parts.is_empty() {
@@ -522,6 +649,8 @@ impl SimpleScheduler {
                         .get_mut(resource_id)
                         .expect("selection references known resource");
                     tl.book(piece.start_ms, piece.end_ms, *usage);
+                    // What an offer found of this resource is no longer known to hold.
+                    books.booked(position[resource_id.as_str()]);
                     let companion = piece.companions.contains(resource_id);
                     let mut assignment = Assignment::new(
                         &activity.id,
@@ -539,6 +668,20 @@ impl SimpleScheduler {
                 }
             }
             // The offers that read a resource just booked are made again.
+            if cheap.is_some() {
+                let booked = ResourceSet::of(
+                    resources.len(),
+                    placement
+                        .selections
+                        .iter()
+                        .map(|(rid, _, _)| position[rid.as_str()]),
+                );
+                for (j, start) in quick.iter_mut().enumerate() {
+                    if start.is_some() && eligible[j][cursor[j]].meets(&booked) {
+                        *start = None;
+                    }
+                }
+            }
             kept[i] = None;
             for offer in kept.iter_mut() {
                 if offer.as_ref().is_some_and(|(_, read)| {
@@ -830,7 +973,11 @@ impl SimpleScheduler {
         };
         // The setup a resource charges for this activity, given the activity's
         // own setup on the resources it runs on.
+        let any_matrix = !self.transition_matrices.is_empty();
         let setup_for = |resource_id: &str, own_setup_ms: i64| -> i64 {
+            if !any_matrix {
+                return own_setup_ms;
+            }
             self.transition_matrices.setup_ms(
                 resource_id,
                 last_category.get(resource_id).map(String::as_str),
@@ -839,42 +986,55 @@ impl SimpleScheduler {
             )
         };
 
+        let any_companions = resources.iter().any(|r| !r.companions.is_empty());
+
         // Phase 1: 고정점 — 모든 requirement가 t에서 시작 가능한 최소 t.
         // Each candidate is judged on its own time there; at the same start
         // the one that processes faster is taken (non-delay first, then the
         // shorter processing).
         let mut t = ready;
-        let mut selections: Vec<(String, i32)> = Vec::new();
+        let mut selections: Vec<(&str, i32)> = Vec::new();
+        let mut fits: Vec<(i64, i64, &str)> = Vec::new();
         for _ in 0..MAX_FIXED_POINT_ITERS {
             selections.clear();
             let mut t_next = t;
             for req in &activity.resource_requirements {
-                let mut fits: Vec<(i64, i64, &str)> = req
-                    .eligible(resources)
-                    .map(|r| r.id.as_str())
-                    .filter_map(|rid| {
-                        let d = activity.duration_on([rid]);
-                        let span = setup_for(rid, d.setup_ms) + d.process_ms + d.teardown_ms;
-                        let tl = timelines.get(rid)?;
-                        let from = t.max(arrival(rid));
-                        let fit = if activity.resumable {
-                            tl.earliest_resumable(from, span, req.usage)
-                                .map(|(fit, _)| fit)
-                        } else {
-                            tl.earliest_fit(from, span, req.usage)
-                        };
-                        // With its companions free over the same span.
-                        let fit = with_companions(
-                            fit?,
-                            span,
-                            (rid, req.usage),
-                            resources,
-                            timelines,
-                            activity.resumable,
-                        )?;
-                        Some((fit, d.process_ms, rid))
-                    })
-                    .collect();
+                fits.clear();
+                fits.extend(
+                    req.eligible(resources)
+                        .map(|r| r.id.as_str())
+                        .filter_map(|rid| {
+                            let d = activity.duration_on([rid]);
+                            let span = setup_for(rid, d.setup_ms) + d.process_ms + d.teardown_ms;
+                            let tl = timelines.get(rid)?;
+                            let from = t.max(arrival(rid));
+                            // What an earlier requirement of this activity already takes of the
+                            // resource counts: two requirements overload a resource of capacity
+                            // one, which then fills only one of them.
+                            let usage = req.usage
+                                + selections
+                                    .iter()
+                                    .filter(|(taken, _)| *taken == rid)
+                                    .map(|&(_, units)| units)
+                                    .sum::<i32>();
+                            let fit = if activity.resumable {
+                                tl.earliest_resumable(from, span, usage).map(|(fit, _)| fit)
+                            } else {
+                                tl.earliest_fit(from, span, usage)
+                            };
+                            // With its companions free over the same span.
+                            let fit = with_companions(
+                                fit?,
+                                span,
+                                (rid, usage),
+                                resources,
+                                any_companions,
+                                timelines,
+                                activity.resumable,
+                            )?;
+                            Some((fit, d.process_ms, rid))
+                        }),
+                );
                 // 동시각이면 짧은 처리, 그다음 자원 선언 순서 (stable sort)
                 fits.sort_by_key(|&(fit, process, _)| (fit, process));
                 if (fits.len() as i32) < req.quantity {
@@ -882,7 +1042,7 @@ impl SimpleScheduler {
                 }
                 for &(fit, _, rid) in fits.iter().take(req.quantity as usize) {
                     t_next = t_next.max(fit);
-                    selections.push((rid.to_string(), req.usage));
+                    selections.push((rid, req.usage));
                 }
             }
             if t_next == t {
@@ -893,12 +1053,12 @@ impl SimpleScheduler {
 
         // Phase 2: the time on the chosen resources together, with a common
         // span D (the largest setup), re-checked on every resource.
-        let d = activity.duration_on(selections.iter().map(|(rid, _)| rid.as_str()));
+        let d = activity.duration_on(selections.iter().map(|&(rid, _)| rid));
         let selections: Vec<(String, i64, i32)> = selections
             .into_iter()
             .map(|(rid, usage)| {
-                let setup = setup_for(&rid, d.setup_ms);
-                (rid, setup, usage)
+                let setup = setup_for(rid, d.setup_ms);
+                (rid.to_string(), setup, usage)
             })
             .collect();
         let max_setup = selections.iter().map(|&(_, s, _)| s).max().unwrap_or(0);
@@ -908,6 +1068,7 @@ impl SimpleScheduler {
         let mut companions: Vec<String> = Vec::new();
         for c in selections
             .iter()
+            .filter(|_| any_companions)
             .flat_map(|(rid, _, _)| companions_of(rid, resources))
         {
             if selections.iter().all(|(s, _, _)| s != c) && !companions.contains(c) {
@@ -921,10 +1082,10 @@ impl SimpleScheduler {
         }
         for _ in 0..MAX_FIXED_POINT_ITERS {
             let mut t_next = t;
-            for (rid, _, usage) in &selections {
+            for (rid, _, _) in &selections {
                 let tl = timelines.get(rid).expect("selected resource has timeline");
                 // None: 캘린더가 D를 영원히 못 담음
-                let fit = tl.earliest_fit(t, d, *usage)?;
+                let fit = tl.earliest_fit(t, d, taken_of(&selections, rid))?;
                 t_next = t_next.max(fit);
             }
             // Within the activity's own working time.
@@ -959,10 +1120,10 @@ impl SimpleScheduler {
     ) -> Option<Placement> {
         let selected: Vec<(&ResourceTimeline, i32)> = selections
             .iter()
-            .map(|(rid, _, usage)| {
+            .map(|(rid, _, _)| {
                 (
                     timelines.get(rid).expect("selected resource has timeline"),
-                    *usage,
+                    taken_of(&selections, rid),
                 )
             })
             .collect();
@@ -1012,6 +1173,8 @@ impl SimpleScheduler {
             transition_matrices: request.transition_matrices.clone(),
             rules: self.rules.clone(),
             fixed: self.fixed.clone(),
+            cheap_offers: self.cheap_offers,
+            offer_memos: self.offer_memos,
         };
         let mut schedule = scheduler.schedule(&request.problem, request.start_time_ms);
         let input = super::feasibility::FeasibilityInput {
@@ -1049,6 +1212,29 @@ fn time_only_span(
     }
 }
 
+/// The candidate with the lowest key for the activity it would start next (`cursor[task]`):
+/// as [`RuleEngine::best_of`] decides for one rule that scores a task by that key -- a score
+/// beats the best so far only by more than the engine's relative tolerance, so a tie goes to
+/// the candidate listed first.
+fn lowest_key(keys: &[Vec<f64>], candidates: &[usize], cursor: &[usize]) -> usize {
+    let key = |i: usize| {
+        keys.get(i)
+            .and_then(|task| task.get(cursor[i]))
+            .copied()
+            .unwrap_or(f64::INFINITY)
+    };
+    let mut best = candidates[0];
+    let mut best_key = key(best);
+    for &i in &candidates[1..] {
+        let k = key(i);
+        if (k - best_key).abs() > DEFAULT_EPSILON * k.abs().max(best_key.abs()) && k < best_key {
+            best = i;
+            best_key = k;
+        }
+    }
+    best
+}
+
 /// The state a rule judges one decision on.
 ///
 /// Every task with an offer is waiting; for each one competing now: its
@@ -1059,76 +1245,116 @@ fn time_only_span(
 /// planned span so far, per unit of capacity (LPUL).
 #[allow(clippy::too_many_arguments)]
 fn decision_context(
+    fields: ContextFields,
     tasks: &[Task],
     eligible: &[Vec<ResourceSet>],
     timelines: &HashMap<String, ResourceTimeline>,
     fixed: &HashMap<&str, Vec<&Assignment>>,
     cursor: &[usize],
     ready: &[i64],
-    offers: &[(usize, Placement)],
+    offers: &[(usize, i64)],
     conflict: &[usize],
     start_time_ms: i64,
 ) -> SchedulingContext {
     let time = conflict
         .iter()
-        .map(|&k| offers[k].1.start_ms)
+        .map(|&k| offers[k].1)
         .min()
         .expect("the conflict set is non-empty");
     let mut context = SchedulingContext::at_time(time);
 
-    let wanted: Vec<(usize, &ResourceSet)> = offers
-        .iter()
-        .map(|&(i, _)| (i, &eligible[i][cursor[i]]))
-        .collect();
+    // The offers by the resources their activity may use, counted: a queue is asked of a few
+    // distinct sets of resources, never of every offer (that would be competing tasks times
+    // offers at each decision), and each distinct set is asked once.
+    let mut wanted: Vec<(&ResourceSet, usize)> = Vec::new();
+    let mut queue_of: HashMap<&[u64], usize> = HashMap::new();
+    if fields.contains(ContextFields::NEXT_QUEUE) {
+        let mut at: HashMap<&[u64], usize> = HashMap::new();
+        for &(i, _) in offers {
+            let set = &eligible[i][cursor[i]];
+            match at.get(set.0.as_slice()) {
+                Some(&g) => wanted[g].1 += 1,
+                None => {
+                    at.insert(set.0.as_slice(), wanted.len());
+                    wanted.push((set, 1));
+                }
+            }
+        }
+    }
     // The rules judge the competing tasks only, so their entries are the
     // ones filled.
-    for &k in conflict {
-        let i = offers[k].0;
-        let (task, c) = (&tasks[i], cursor[i]);
-        let remaining: i64 = task.activities[c..]
-            .iter()
-            .map(|a| a.duration.total_ms())
-            .sum();
-        let next_queue = task.activities[c + 1..]
-            .iter()
-            .position(|a| !a.resource_requirements.is_empty() && !fixed.contains_key(a.id.as_str()))
-            .map(|n| {
-                let usable = &eligible[i][c + 1 + n];
-                wanted
+    let per_task = ContextFields::REMAINING_WORK
+        .union(ContextFields::NEXT_QUEUE)
+        .union(ContextFields::ARRIVALS)
+        .union(ContextFields::IMMINENT_ACTIVITY);
+    if fields.intersects(per_task) {
+        for &k in conflict {
+            let i = offers[k].0;
+            let (task, c) = (&tasks[i], cursor[i]);
+            if fields.contains(ContextFields::REMAINING_WORK) {
+                let remaining: i64 = task.activities[c..]
                     .iter()
-                    .filter(|(j, rs)| *j != i && rs.meets(usable))
-                    .count()
-            })
-            .unwrap_or(0);
-        context.imminent_activity.insert(task.id.clone(), c);
-        context.remaining_work.insert(task.id.clone(), remaining);
-        context.arrival_times.insert(task.id.clone(), ready[i]);
-        context
-            .next_queue_length
-            .insert(task.id.clone(), next_queue);
+                    .map(|a| a.duration.total_ms())
+                    .sum();
+                context.remaining_work.insert(task.id.clone(), remaining);
+            }
+            if fields.contains(ContextFields::NEXT_QUEUE) {
+                let next_queue = task.activities[c + 1..]
+                    .iter()
+                    .position(|a| {
+                        !a.resource_requirements.is_empty() && !fixed.contains_key(a.id.as_str())
+                    })
+                    .map(|n| {
+                        let usable = &eligible[i][c + 1 + n];
+                        let ahead = *queue_of.entry(usable.0.as_slice()).or_insert_with(|| {
+                            wanted
+                                .iter()
+                                .filter(|(set, _)| set.meets(usable))
+                                .map(|&(_, offers)| offers)
+                                .sum()
+                        });
+                        // The task's own offer is not in the queue ahead of it.
+                        ahead - usize::from(eligible[i][c].meets(usable))
+                    })
+                    .unwrap_or(0);
+                context
+                    .next_queue_length
+                    .insert(task.id.clone(), next_queue);
+            }
+            if fields.contains(ContextFields::IMMINENT_ACTIVITY) {
+                context.imminent_activity.insert(task.id.clone(), c);
+            }
+            if fields.contains(ContextFields::ARRIVALS) {
+                context.arrival_times.insert(task.id.clone(), ready[i]);
+            }
+        }
     }
 
-    let competing: i64 = conflict
-        .iter()
-        .map(|&k| {
-            let i = offers[k].0;
-            tasks[i].activities[cursor[i]].duration.total_ms()
-        })
-        .sum();
-    context.average_processing_time = Some(competing as f64 / conflict.len() as f64);
+    if fields.contains(ContextFields::AVERAGE_PROCESSING_TIME) {
+        let competing: i64 = conflict
+            .iter()
+            .map(|&k| {
+                let i = offers[k].0;
+                tasks[i].activities[cursor[i]].duration.total_ms()
+            })
+            .sum();
+        context.average_processing_time = Some(competing as f64 / conflict.len() as f64);
+    }
 
-    let span = timelines
-        .values()
-        .filter_map(ResourceTimeline::latest_end)
-        .max()
-        .map_or(0, |end| end - start_time_ms);
-    for (id, tl) in timelines {
-        let load = if span > 0 {
-            (tl.booked_ms() as f64 / (f64::from(tl.capacity()) * span as f64)).min(1.0)
-        } else {
-            0.0
-        };
-        context.resource_utilization.insert(id.clone(), load);
+    if fields.contains(ContextFields::UTILIZATION) {
+        let span = timelines
+            .values()
+            .filter_map(ResourceTimeline::latest_end)
+            .max()
+            .map_or(0, |end| end - start_time_ms);
+        for (id, tl) in timelines {
+            let load = if span > 0 {
+                (tl.booked_ms() as f64 / (f64::from(tl.capacity()) * span as f64)).min(1.0)
+            } else {
+                0.0
+            };
+            context.resource_utilization.insert(id.clone(), load);
+        }
     }
     context
 }
@@ -1213,6 +1439,15 @@ fn balanced_works(
     (works.iter().all(|&w| w >= floor) && changed).then_some(works)
 }
 
+/// The units of `resource_id` the selected requirements take together.
+fn taken_of(selections: &[(String, i64, i32)], resource_id: &str) -> i32 {
+    selections
+        .iter()
+        .filter(|(rid, _, _)| rid == resource_id)
+        .map(|&(_, _, usage)| usage)
+        .sum()
+}
+
 /// The companions `resource_id` declares ([`Resource::companions`]).
 fn companions_of<'a>(resource_id: &str, resources: &'a [Resource]) -> &'a [String] {
     resources
@@ -1229,9 +1464,15 @@ fn with_companions(
     span: i64,
     (resource_id, usage): (&str, i32),
     resources: &[Resource],
+    any_companions: bool,
     timelines: &HashMap<String, ResourceTimeline>,
     resumable: bool,
 ) -> Option<i64> {
+    // Finding the resource by name is a scan of them all, once for every candidate of every
+    // placement: when no resource has a companion there is nothing to find.
+    if !any_companions {
+        return Some(fit);
+    }
     let companions = companions_of(resource_id, resources);
     if companions.is_empty() {
         return Some(fit);
@@ -2143,6 +2384,116 @@ mod tests {
         assert_eq!(start_of(&mwkr, "J1_O1"), 0, "MWKR: 105 > 30");
     }
 
+    /// The queue ahead of a task is the number of the other offers whose activity may use a
+    /// resource the task's next activity may. The count is made over sets of resources, not
+    /// offer by offer, and must be what the definition gives.
+    #[test]
+    fn the_queue_at_the_next_step_counts_what_the_definition_counts() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut below = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let kinds = ["A", "B", "C"];
+        let (mut asked, mut waiting) = (0, 0);
+        for _ in 0..600 {
+            let resources: Vec<Resource> = (0..2 + below(7))
+                .map(|k| Resource::new(format!("R{k}"), kinds[below(3) as usize]))
+                .collect();
+            let tasks: Vec<Task> = (0..2 + below(30))
+                .map(|t| {
+                    let mut task = Task::new(format!("T{t}"));
+                    for s in 0..1 + below(3) {
+                        let mut a = Activity::new(format!("T{t}-{s}"), format!("T{t}"), s as i32)
+                            .with_process_time(100);
+                        for _ in 0..below(3) {
+                            let mut req = ResourceRequirement::new(kinds[below(3) as usize]);
+                            if below(4) == 0 {
+                                let pick = format!("R{}", below(resources.len() as u64));
+                                req = req.with_candidates(vec![pick]);
+                            }
+                            a = a.with_requirement(req);
+                        }
+                        task = task.with_activity(a);
+                    }
+                    task
+                })
+                .collect();
+            let position: HashMap<&str, usize> = resources
+                .iter()
+                .enumerate()
+                .map(|(k, r)| (r.id.as_str(), k))
+                .collect();
+            let eligible: Vec<Vec<ResourceSet>> = tasks
+                .iter()
+                .map(|t| {
+                    t.activities
+                        .iter()
+                        .map(|a| {
+                            ResourceSet::of(
+                                resources.len(),
+                                a.eligible_resources(&resources)
+                                    .iter()
+                                    .map(|id| position[id]),
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+            let cursor: Vec<usize> = tasks
+                .iter()
+                .map(|t| below(t.activities.len() as u64) as usize)
+                .collect();
+            let offers: Vec<(usize, i64)> = (0..tasks.len())
+                .filter(|_| below(3) != 0)
+                .map(|i| (i, 0))
+                .collect();
+            if offers.is_empty() {
+                continue;
+            }
+            let conflict: Vec<usize> = (0..offers.len()).filter(|_| below(2) == 0).collect();
+            if conflict.is_empty() {
+                continue;
+            }
+            let context = decision_context(
+                ContextFields::NEXT_QUEUE,
+                &tasks,
+                &eligible,
+                &HashMap::new(),
+                &HashMap::new(),
+                &cursor,
+                &vec![0; tasks.len()],
+                &offers,
+                &conflict,
+                0,
+            );
+            for &k in &conflict {
+                let i = offers[k].0;
+                let c = cursor[i];
+                let want = tasks[i].activities[c + 1..]
+                    .iter()
+                    .position(|a| !a.resource_requirements.is_empty())
+                    .map_or(0, |n| {
+                        let usable = &eligible[i][c + 1 + n];
+                        offers
+                            .iter()
+                            .filter(|&&(j, _)| j != i && eligible[j][cursor[j]].meets(usable))
+                            .count()
+                    });
+                assert_eq!(context.next_queue_length[&tasks[i].id], want, "task {i}");
+                asked += 1;
+                waiting += usize::from(want > 0);
+            }
+        }
+        // The comparison must have met both an empty queue and a waiting one.
+        assert!(
+            asked > 1_000 && waiting > 200,
+            "{asked} asked, {waiting} waiting"
+        );
+    }
+
     #[test]
     fn winq_counts_who_waits_at_the_next_machine() {
         // J1 goes on to M2, where J3 already waits; J2 goes on to the idle M3.
@@ -2661,5 +3012,62 @@ mod tests {
         assert_eq!(span_of(&s, "cut"), (0, 1_000));
         assert_eq!(span_of(&s, "bend"), (1_000, 2_000));
         assert!(s.violations.is_empty(), "{:?}", s.violations);
+    }
+}
+
+#[cfg(test)]
+mod requirement_tests {
+    use super::*;
+    use crate::models::{ResourceRequirement, ViolationType};
+
+    fn two_requirements(resources: Vec<Resource>) -> Schedule {
+        let activity = Activity::new("A", "T", 0)
+            .with_process_time(100)
+            .with_requirement(ResourceRequirement::new("Machine"))
+            .with_requirement(ResourceRequirement::new("Machine"));
+        let problem =
+            Problem::new(vec![Task::new("T").with_activity(activity)], resources).expect("valid");
+        SimpleScheduler::new().schedule(&problem, 0)
+    }
+
+    fn on(schedule: &Schedule) -> Vec<&str> {
+        let mut ids: Vec<&str> = schedule
+            .assignments
+            .iter()
+            .map(|a| a.resource_id.as_str())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn two_requirements_of_one_type_take_two_resources() {
+        let schedule = two_requirements(vec![
+            Resource::new("M0", "Machine"),
+            Resource::new("M1", "Machine"),
+        ]);
+        assert_eq!(on(&schedule), ["M0", "M1"]);
+        assert!(schedule.violations.is_empty(), "{:?}", schedule.violations);
+    }
+
+    #[test]
+    fn one_resource_cannot_fill_two_requirements_that_overload_it() {
+        let schedule = two_requirements(vec![Resource::new("M0", "Machine")]);
+        assert!(
+            schedule.assignments.is_empty(),
+            "{:?}",
+            schedule.assignments
+        );
+        assert!(schedule
+            .violations
+            .iter()
+            .any(|v| v.violation_type == ViolationType::RequirementUnfilled));
+    }
+
+    #[test]
+    fn a_resource_with_room_for_both_usages_may_fill_both() {
+        let schedule = two_requirements(vec![Resource::new("M0", "Machine").with_capacity(2)]);
+        assert_eq!(on(&schedule), ["M0", "M0"]);
+        assert!(schedule.violations.is_empty(), "{:?}", schedule.violations);
     }
 }

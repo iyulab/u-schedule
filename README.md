@@ -60,6 +60,41 @@ A `SchedulingContext` you build yourself for `RuleEngine::sort_indices` may
 leave fields empty; each rule then reads the task as a whole (SPT the total
 processing time, LWKR the total work, WINQ 0).
 
+A rule of your own implements `DispatchingRule`. Say which parts of the context
+it reads with `reads`: a decision builds only those, so the rest is not built
+for every competing job at every decision (the default is all of the context, so
+a rule that says nothing is always right, only slower). A part a rule reads
+without declaring it comes empty.
+
+```rust
+use u_schedule::dispatching::{ContextFields, DispatchingRule, SchedulingContext};
+use u_schedule::models::Task;
+
+/// The job with the least work left goes first.
+#[derive(Debug)]
+struct LeastWorkLeft;
+
+impl DispatchingRule for LeastWorkLeft {
+    fn name(&self) -> &'static str {
+        "LEAST_WORK_LEFT"
+    }
+
+    fn evaluate(&self, task: &Task, context: &SchedulingContext) -> f64 {
+        context.remaining_work_ms(task) as f64
+    }
+
+    fn reads(&self) -> ContextFields {
+        ContextFields::REMAINING_WORK
+    }
+}
+
+let context = SchedulingContext::at_time(0).with_remaining_work("J1", 500);
+let rule = LeastWorkLeft;
+assert_eq!(rule.evaluate(&Task::new("J1"), &context), 500.0);
+assert!(rule.reads().contains(ContextFields::REMAINING_WORK));
+assert!(!rule.reads().contains(ContextFields::NEXT_QUEUE));
+```
+
 Measured on Taillard's 40 job-shop instances `ta01`–`ta40` (15×15 to 30×15),
 makespan gap to the optimum or best known upper bound, mean over instances
 (`examples/taillard.rs`):
@@ -160,7 +195,7 @@ assert_eq!(found.cost, 0.0);
 
 ```toml
 [dependencies]
-u-schedule = "0.35"
+u-schedule = "0.36"
 ```
 
 ```rust
@@ -795,6 +830,14 @@ and a readable `message`; `makespan_mismatch` carries `reported` and `actual`.
 | `mutation_rate` | 0.0 -- 1.0 | 0.1 |
 | `tardiness_weight` | 0.0 -- 1.0 | 0.5 |
 | `seed` | optional, a whole number from 0 to 2^64 − 1 | random |
+| `time_limit_ms` | optional, a whole number >= 1 (milliseconds) | none |
+
+A run decodes about `population_size × max_generations × (1 + local_search_steps)` schedules, and the
+call is synchronous: 300 jobs of four steps on eight machines with a population of 30 and 30 generations takes
+about two minutes. Set `time_limit_ms` to bound it: the search stops between two children once the budget is
+spent and returns the best schedule it has (`stop_reason` `"time_limit"`); one child costs its local search,
+so on a large problem the run can pass the budget by about that much. Lowering `local_search_steps` (0 turns
+it off) makes every generation cheaper.
 
 #### Errors
 

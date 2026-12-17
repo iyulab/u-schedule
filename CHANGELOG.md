@@ -8,9 +8,90 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-11-23
+
+### Added
+
+- `DispatchingRule::reads` and `ContextFields`: a rule says which parts of the `SchedulingContext` it reads (the default
+  is all of it). `SimpleScheduler` builds only those for each decision; the built-in rules and the search's own key rule
+  declare theirs, and a policy that chooses the rules per decision gets the whole context. A rule that reads a part it
+  did not declare sees it empty, so declare every field the rule touches.
+- `Schedule::index` and `ScheduleIndex`: the assignments and time-only spans of a schedule looked up by activity and by
+  task in constant time, with the answers of `assignments_for_activity_all`, `time_only_for_activity` and
+  `task_completion_time` (which look through every assignment each time, as they always did: asking about every task of
+  a schedule is quadratic through them, linear through the index).
+- `solve_jobshop` takes `ga_config.time_limit_ms` (at least 1, a wall-clock budget in milliseconds): the search stops
+  between two children once it is spent and returns the best schedule it has, with `stop_reason` `"time_limit"`. The
+  call is synchronous and a run decodes about `population_size × max_generations × (1 + local_search_steps)`
+  schedules, so without a limit a large problem runs for minutes (300 jobs of four steps on eight machines, population
+  30, 30 generations: about two minutes). A child costs its local search, so a run can pass the budget by about that much.
+
 ### Changed
 
 - Requires u-numflow 0.17.
+- Dispatching (`run_schedule`, `SimpleScheduler::schedule`) does less work per placement: it no longer scans every resource
+  by name to look for companions when none has one, skips the transition-matrix lookup when there is none, and reuses its
+  buffers, borrows resource ids instead of copying them and no longer copies every pending offer at each decision. The schedules are unchanged (pinned by a test on 24 random
+  problems under five rules). With many machines this is about twice as fast (2,000 jobs on 50 machines 45 s → 23 s,
+  on 10 machines 11 s → 8.5 s); the work still grows with the square of the number of jobs.
+- Dispatching finds when each offer would start without placing the activity, where its resources allow it (no
+  transition matrix, companion or transport, and an activity that is not resumable, split or overlapped, with no
+  calendar of its own and the same time on every resource), and places only the activity it picks; the rest are
+  placed in full as before. A resource of capacity one with no calendar finds the earliest gap in one step through
+  a long run of bookings that leave no gap. The schedules are unchanged (the pinned schedules are, and random
+  problems with every kind of activity mixed agree with placing every offer in full). It also builds only the parts
+  of the scheduling context the rules deciding read (see `DispatchingRule::reads`), where it built all of it for
+  every competing job at every decision. With one operation per job, 3,000 jobs on one machine 12.3 s → 1.5 s and on
+  10 machines 20.7 s → 5.1 s; with one to three operations per job on a machine pool and a small operator pool, 2,000
+  jobs on 5 machines 8.1 s → 4.1 s and on 20 machines 14.6 s → 12.6 s (the work still grows with the square of the
+  number of jobs, and with the machines).
+- Dispatching asks an offer's start again at each decision only for the resources that were booked since: it keeps,
+  per offer, the earliest start each resource gave and goes on from the start found before (a booking only moves
+  starts later), where it asked every resource again from the ready time. This applies where the requirements of an
+  activity share no resource and the activity is of the kind whose start is found without placing it; the answer is
+  the one the full search gives, bound on its passes included. The schedules are unchanged (random problems with every
+  kind of activity, and a shop floor of three sizes under three rules, agree with scheduling without it; a test asks
+  the same offers again between random bookings). With one to three operations per job on a machine pool and a small
+  operator pool, 2,000 jobs on 20 machines: priority 11.5 s → 2.8 s, SPT 12.4 s → 3.8 s, WINQ then SPT 9.9 s → 3.8 s;
+  on 5 machines 3.5 s → 1.4 s, 5.5 s → 2.8 s, 4.8 s → 3.1 s. With one operation per job, 3,000 jobs on 10 machines
+  5.1 s → 2.3 s. The work at a decision still grows with the number of waiting jobs.
+- The queue at a task's next step (`SchedulingContext::next_queue_length`, read by WINQ) is counted over the distinct
+  sets of resources the waiting offers may use, not offer by offer for every competing job: the work at a decision
+  grew with competing jobs times waiting offers, and now with the offers plus the distinct sets. The schedules are
+  unchanged (a test compares the count with its definition on 600 random problems). With one to three operations per
+  job on a machine pool and a small operator pool, WINQ then SPT on 2,000 jobs: 5 machines 11.6 s → 4.8 s, 20 machines
+  14.6 s → 9.9 s.
+- The feasibility check (`check_schedule`, and what `SimpleScheduler` and the searches run after a schedule is made), the
+  KPIs and the search cost ask the schedule about each activity and task through an index instead of looking through
+  every assignment each time: checking a schedule grows with its size, not with its square (16,000 jobs of two steps on
+  20 machines: 20.9 s → 0.26 s; 2,000 jobs: 0.17 s → 0.02 s). The violations found are unchanged (compared on 2,500
+  generated problems with schedules made wrong in eight ways).
+- Dispatching finds the start of an offer in a closed form once the offer is asked from after the start of the last
+  booking of every resource it may take, where each has one unit and no calendar: such a resource is free from the end
+  of its latest booking, so the start is the latest of that time and the times from which the resources of each
+  requirement are free. These are found once for all offers that ask the same of the same resources, not once per
+  offer. The schedules are unchanged (pinned by comparisons with the search from the ready time on random ledgers:
+  bookings ahead of and behind the time asked from, offers of no length, bounds of one to six passes). 2,000 jobs on
+  20 machines: priority 2.9 s → 0.7 s, shortest processing time 3.8 s → 1.5 s; 6,000 jobs: 34 s → 17 s and 46 s → 29 s.
+  The work still grows with the square of the number of jobs.
+- `DispatchSearch` decodes a chromosome by deciding each conflict by the keys directly (the task whose next activity has
+  the lowest key, a tie to the one listed first, with the rule engine's tolerance) instead of through a dispatching rule
+  that looked each task's key up by its id in two maps at every decision, with a context of the same kind built for it.
+  The schedules and the search's results are unchanged (compared with the rule on 1,500 generated problems with keys that
+  tie, and on the choice itself with ties, near ties and activities with no key). One decode on shop-floor shaped
+  problems with 20 machines: 2,000 jobs 1.3 s → 0.5 s, 4,000 jobs 9.2 s → 3.8 s (as long as dispatching by priority).
+
+### Fixed
+
+- An activity with two requirements of one type (two `Machine` requirements, say) is no longer placed on one resource
+  twice while another is free. What the requirements before one take of a resource now counts toward it, so a resource
+  of capacity one fills only one of them (the activity is left unplaced and reported as unfilled when no second
+  resource can take it), and a resource with room for both usages may fill both. Before, both requirements picked the
+  same resource and the schedule overloaded it.
+- `Schedule::violations` lists capacity violations in resource-id order. With two or more resources over capacity their
+  order used to change from one run to the next on the same input.
+- `run_schedule` (WebAssembly) assembles its answer in time linear in the number of jobs: it looked up each assignment's job by
+  scanning the job list, which grew with the square of the number of jobs (8,000 jobs: 0.10 s → 0.002 s of the call).
 
 ### Fixed
 
