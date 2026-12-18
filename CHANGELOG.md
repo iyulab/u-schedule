@@ -11,6 +11,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 ### Changed
 
 - Requires u-metaheur 0.20.
+- `search_schedule`: `search.stagnation_limit` takes 0 (it was refused below 1), which never stops the search for a
+  stall -- it runs on to `max_generations` or `time_limit_ms`. The default stays 30 generations.
 
 ### Fixed
 

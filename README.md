@@ -669,7 +669,7 @@ console.log(found.dispatching_cost, found.cost); // 10 0 -- FCFS runs the urgent
 
 `input` is `run_schedule`'s. `search` (optional) takes `population_size` (at least 3,
 default 40), `max_generations` (at least 1, default 100), `stagnation_limit`
-(generations without a better schedule before stopping, at least 1, default 30),
+(generations without a better schedule before stopping, at least 0, default 30; 0 never stops for a stall),
 `seed` (a whole number 0 to 2^64 − 1 — the same input and seed give the same
 schedule when no `time_limit_ms` is set; absent: fresh entropy), `time_limit_ms`
 (at least 1) and `tardiness_weight` (`w` in `[0, 1]`, default 0). The output is

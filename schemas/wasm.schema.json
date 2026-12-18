@@ -931,7 +931,7 @@
         },
         "stagnation_limit": {
           "default": 30,
-          "description": "Generations without a better schedule before the search stops, at\nleast 1 (default 30).",
+          "description": "Generations without a better schedule before the search stops, at\nleast 0 (default 30); 0 never stops for a stall -- the search runs on\nto `max_generations` or `time_limit_ms`.",
           "format": "int128",
           "type": "integer"
         },

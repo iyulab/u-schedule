@@ -1404,7 +1404,8 @@ struct SearchConfig {
     #[tsify(optional, type = "number")]
     max_generations: i128,
     /// Generations without a better schedule before the search stops, at
-    /// least 1 (default 30).
+    /// least 0 (default 30); 0 never stops for a stall -- the search runs on
+    /// to `max_generations` or `time_limit_ms`.
     #[serde(default = "default_search_stagnation", deserialize_with = "whole")]
     #[tsify(optional, type = "number")]
     stagnation_limit: i128,
@@ -1514,7 +1515,7 @@ fn search_jobs(input: &ScheduleInput, search: &SearchConfig) -> Result<SearchOut
         .with_stagnation_limit(count(
             "search.stagnation_limit",
             search.stagnation_limit,
-            1,
+            0,
         )?);
     if let Some(seed) = search.seed {
         brkga = brkga.with_seed(whole_in::<u64>("search.seed", seed, 0, u64::MAX.into())?);
@@ -4940,6 +4941,34 @@ mod search_tests {
             ..SearchConfig::default()
         });
         assert_eq!(e.fields["parameter"], "search.time_limit_ms");
+        let e = refused(SearchConfig {
+            stagnation_limit: -1,
+            ..SearchConfig::default()
+        });
+        assert_eq!(e.fields["parameter"], "search.stagnation_limit");
+        assert_eq!(e.fields["min"], 0.0);
+    }
+
+    /// `stagnation_limit` 0 never stops the search for a stall: it runs to
+    /// its generation budget; a small limit stops it on the stall.
+    #[test]
+    fn a_stagnation_limit_of_zero_runs_to_the_generation_budget() {
+        let input = jobs();
+        let stop = |stagnation_limit: i128| {
+            let out = search_jobs(
+                &input,
+                &SearchConfig {
+                    max_generations: 60,
+                    stagnation_limit,
+                    seed: Some(5),
+                    ..SearchConfig::default()
+                },
+            )
+            .expect("searched");
+            serde_json::to_value(&out).expect("serialize")["stop_reason"].clone()
+        };
+        assert_eq!(stop(0), "iteration_limit");
+        assert_eq!(stop(2), "no_improvement");
     }
 
     /// One job leaves nothing to search: the rule's schedule, no generations.
