@@ -8,6 +8,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+## [0.37.1] - 2026-12-19
+
 ### Fixed
 
 - WebAssembly `search_schedule` returned a JavaScript `Map` instead of the plain object its declared type
