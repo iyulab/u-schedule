@@ -8,6 +8,14 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Fixed
+
+- WebAssembly `search_schedule` returned a JavaScript `Map` instead of the plain object its declared type
+  (`SearchOutput`) describes, so `result.cost`, `result.schedule` and every other field read as `undefined`; the values
+  were only reachable through `result.get("cost")`. It now returns a plain object like every other function. A caller
+  that worked around it with `.get(...)` reads the properties directly instead. The other functions, the Rust API and
+  the schedules themselves are unchanged.
+
 ## [0.37.0] - 2026-12-18
 
 ### Changed

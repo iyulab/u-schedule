@@ -614,8 +614,14 @@ fn js_err(error: impl Into<WireError>) -> JsValue {
 }
 
 /// Serializes a response; a failure is reported rather than unwrapped.
+///
+/// A map becomes a plain object. The serializer's default is a JavaScript
+/// `Map`, and serde sees a map wherever a struct flattens another
+/// (`SearchOutput`): the answer would arrive with no `cost` property to read.
 fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
-    serde_wasm_bindgen::to_value(value).map_err(|e| js_err(WireError::internal(e.to_string())))
+    value
+        .serialize(&serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true))
+        .map_err(|e| js_err(WireError::internal(e.to_string())))
 }
 
 /// A NaN or ±Infinity found in a JS argument, and where it sits.
