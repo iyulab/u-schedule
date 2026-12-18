@@ -8,6 +8,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-18
+
 ### Changed
 
 - Requires u-metaheur 0.20.
