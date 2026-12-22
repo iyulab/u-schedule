@@ -8,6 +8,22 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Added
+
+- `solve_jobshop` reads `ga_config.stagnation_limit`: how many generations may pass without a better schedule before
+  the search stops, from 0; 0 never stops it for that. It was 50 with no way to change it, so a run with a
+  `time_limit_ms` could stop long before the time was up. The default stays 50.
+
+### Fixed
+
+- The genetic algorithm (`SchedulingGaProblem`, `solve_jobshop`) keeps to its time limit inside a child's local
+  search. The limit was looked at only between children, so on a large problem a run could pass it by the time one
+  child takes.
+
+### Changed
+
+- Requires u-metaheur 0.21.
+
 ## [0.38.0] - 2026-12-22
 
 ### Added

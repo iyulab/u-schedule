@@ -166,6 +166,12 @@
             "null"
           ]
         },
+        "stagnation_limit": {
+          "default": 50,
+          "description": "From 0: generations in a row without a better schedule after which the\nsearch stops (`stop_reason` `\"no_improvement\"`), 0 never stopping it for\nthat. To spend a whole `time_limit_ms`, set 0 here and a\n`max_generations` the time does not reach.",
+          "format": "int128",
+          "type": "integer"
+        },
         "tardiness_weight": {
           "default": 0.5,
           "format": "double",
@@ -173,7 +179,7 @@
         },
         "time_limit_ms": {
           "default": null,
-          "description": "Wall-clock budget in milliseconds, at least 1. Absent: none. The search stops\nbetween two children once it is spent and returns the best schedule it has\n(`stop_reason` `\"time_limit\"`); a child costs the population's local search, so on\na large problem the run can pass the budget by about that much.",
+          "description": "Wall-clock budget in milliseconds, at least 1. Absent: none. The search stops\nonce it is spent, inside a child's local search too, and returns the best\nschedule it has (`stop_reason` `\"time_limit\"`).",
           "format": "int128",
           "type": [
             "integer",

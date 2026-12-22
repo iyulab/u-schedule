@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use rand::{Rng, RngExt};
 use u_metaheur::ga::GaProblem;
+use u_metaheur::Deadline;
 
 use super::chromosome::ScheduleChromosome;
 use super::operators::GeneticOperators;
@@ -890,7 +891,7 @@ impl GaProblem for SchedulingGaProblem {
     type Individual = ScheduleChromosome;
 
     /// The dispatching rules' schedules seed the population.
-    fn initial_individuals(&self, _: &u_metaheur::Deadline) -> Vec<ScheduleChromosome> {
+    fn initial_individuals(&self, _: &Deadline) -> Vec<ScheduleChromosome> {
         self.dispatching_seeds()
     }
 
@@ -927,19 +928,40 @@ impl GaProblem for SchedulingGaProblem {
         parent2: &ScheduleChromosome,
         rng: &mut R,
     ) -> Vec<ScheduleChromosome> {
+        self.crossover_within(parent1, parent2, rng, &Deadline::start(None))
+    }
+
+    /// The children, each improved by the local search; one that the deadline
+    /// cuts keeps the best order found by then.
+    fn crossover_within<R: Rng>(
+        &self,
+        parent1: &ScheduleChromosome,
+        parent2: &ScheduleChromosome,
+        rng: &mut R,
+        deadline: &Deadline,
+    ) -> Vec<ScheduleChromosome> {
         let (c1, c2) = self
             .operators
             .crossover(parent1, parent2, &self.activities, rng);
         let mut children = vec![c1, c2];
         for child in &mut children {
-            self.improve(child);
+            self.improve(child, deadline);
         }
         children
     }
 
     fn mutate<R: Rng>(&self, individual: &mut ScheduleChromosome, rng: &mut R) {
+        self.mutate_within(individual, rng, &Deadline::start(None));
+    }
+
+    fn mutate_within<R: Rng>(
+        &self,
+        individual: &mut ScheduleChromosome,
+        rng: &mut R,
+        deadline: &Deadline,
+    ) {
         self.operators.mutate(individual, &self.activities, rng);
-        self.improve(individual);
+        self.improve(individual, deadline);
     }
 }
 
@@ -1133,8 +1155,7 @@ mod tests {
         let decoded = ga.decode(&seed);
         assert!(decoded.makespan_ms() <= dispatched.makespan_ms());
         assert_eq!(
-            ga.initial_individuals(&u_metaheur::Deadline::start(None))
-                .len(),
+            ga.initial_individuals(&Deadline::start(None)).len(),
             5,
             "no deadlines: five rules"
         );
@@ -1313,7 +1334,7 @@ mod tests {
             for _ in 0..5 {
                 let start = ga.create_individual(&mut rng);
                 let mut improved = start.clone();
-                ga.improve(&mut improved);
+                ga.improve(&mut improved, &Deadline::start(None));
                 assert!(
                     ga.decode_semi_active(&improved).makespan_ms()
                         <= ga.decode_semi_active(&start).makespan_ms()
@@ -1338,8 +1359,8 @@ mod tests {
             for _ in 0..5 {
                 let start = few.create_individual(&mut rng);
                 let (mut a, mut b) = (start.clone(), start);
-                few.improve(&mut a);
-                many.improve(&mut b);
+                few.improve(&mut a, &Deadline::start(None));
+                many.improve(&mut b, &Deadline::start(None));
                 assert!(
                     many.decode_semi_active(&b).makespan_ms()
                         <= few.decode_semi_active(&a).makespan_ms()
@@ -1365,7 +1386,7 @@ mod tests {
             for _ in 0..10 {
                 let mut chromosome = ga.create_individual(&mut rng);
                 let before = ga.decode_semi_active(&chromosome).makespan_ms();
-                ga.improve(&mut chromosome);
+                ga.improve(&mut chromosome, &Deadline::start(None));
                 let schedule = ga.decode_semi_active(&chromosome);
                 assert!(schedule.makespan_ms() <= before);
                 assert_eq!(schedule.assignments.len(), 5 * machines);
@@ -1431,7 +1452,7 @@ mod tests {
             fitness: f64::INFINITY,
         };
         assert_eq!(ga.decode_semi_active(&chromosome).makespan_ms(), 20);
-        ga.improve(&mut chromosome);
+        ga.improve(&mut chromosome, &Deadline::start(None));
         assert_eq!(ga.decode_semi_active(&chromosome).makespan_ms(), 10);
         assert!(chromosome.mav.contains(&"M2".to_string()));
     }
@@ -1482,7 +1503,7 @@ mod tests {
             for _ in 0..5 {
                 let mut chromosome = ga.create_individual(&mut rng);
                 let before = ga.decode_semi_active(&chromosome).makespan_ms();
-                ga.improve(&mut chromosome);
+                ga.improve(&mut chromosome, &Deadline::start(None));
                 let schedule = ga.decode_semi_active(&chromosome);
                 assert!(schedule.makespan_ms() <= before);
                 let violations = crate::scheduler::check_schedule(&schedule, &input);
@@ -1501,7 +1522,7 @@ mod tests {
         let mut rng = SmallRng::seed_from_u64(3);
         let mut chromosome = ga.create_individual(&mut rng);
         let before = chromosome.osv.clone();
-        ga.improve(&mut chromosome);
+        ga.improve(&mut chromosome, &Deadline::start(None));
         assert_eq!(chromosome.osv, before);
     }
 
@@ -1774,7 +1795,7 @@ mod tests {
                 activity_index: ga.activity_index.clone(),
                 fitness: f64::INFINITY,
             };
-            ga.improve(&mut chromosome);
+            ga.improve(&mut chromosome, &Deadline::start(None));
             for schedule in [
                 ga.decode_semi_active(&chromosome),
                 ga.decode_active(&chromosome),

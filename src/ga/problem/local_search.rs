@@ -37,12 +37,14 @@ impl SchedulingGaProblem {
     /// critical block that lowers the fitness, until none does or
     /// [`local_search_steps`](Self::local_search_steps) swaps have been made.
     /// The schedule the chromosome's order gives never gets worse, and the
-    /// chromosome decodes to one no longer than before.
+    /// chromosome decodes to one no longer than before -- also when `deadline`
+    /// passes, which it looks at before each move it times: the best order seen
+    /// by then is the result.
     ///
     /// A chromosome that leaves an activity out (no resource, or fewer
     /// occurrences than activities) is left as it is.
-    pub(super) fn improve(&self, chromosome: &mut ScheduleChromosome) {
-        if self.local_search_steps == 0 {
+    pub(super) fn improve(&self, chromosome: &mut ScheduleChromosome, deadline: &Deadline) {
+        if self.local_search_steps == 0 || deadline.passed() {
             return;
         }
         let view = self.view();
@@ -94,7 +96,7 @@ impl SchedulingGaProblem {
         // (activity, the resource it left, until): moving it back is forbidden.
         let mut left: Vec<(usize, usize, usize)> = Vec::new();
         let flexible = self.activities.iter().any(|a| a.candidates.len() > 1);
-        for step in 0..self.local_search_steps {
+        'steps: for step in 0..self.local_search_steps {
             taboo.retain(|&(_, _, until)| until > step);
             left.retain(|&(_, _, until)| until > step);
             let mut best: Option<(f64, Move)> = None;
@@ -105,6 +107,9 @@ impl SchedulingGaProblem {
                 moves.extend(self.reassignments(&view, &ix, &seq, &placed, &links, &path));
             }
             for m in moves {
+                if deadline.passed() {
+                    break 'steps;
+                }
                 let forbidden = match m {
                     Move::Swap(..) | Move::Shift { .. } => {
                         let (u, v) = m.pair(&seq).expect("a block move has a pair");

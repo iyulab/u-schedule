@@ -865,6 +865,7 @@ and a readable `message`; `makespan_mismatch` carries `reported` and `actual`.
 | `population_size` | >= 2 | 100 |
 | `max_generations` | >= 1 | 200 |
 | `local_search_steps` | >= 0 (0 turns the local search off) | 60 |
+| `stagnation_limit` | >= 0, generations without a better schedule before the search stops (0: never for that) | 50 |
 | `mutation_rate` | 0.0 -- 1.0 | 0.1 |
 | `tardiness_weight` | 0.0 -- 1.0 | 0.5 |
 | `seed` | optional, a whole number from 0 to 2^64 − 1 | random |
@@ -872,10 +873,11 @@ and a readable `message`; `makespan_mismatch` carries `reported` and `actual`.
 
 A run decodes about `population_size × max_generations × (1 + local_search_steps)` schedules, and the
 call is synchronous: 300 jobs of four steps on eight machines with a population of 30 and 30 generations takes
-about two minutes. Set `time_limit_ms` to bound it: the search stops between two children once the budget is
-spent and returns the best schedule it has (`stop_reason` `"time_limit"`); one child costs its local search,
-so on a large problem the run can pass the budget by about that much. Lowering `local_search_steps` (0 turns
-it off) makes every generation cheaper.
+about two minutes. Set `time_limit_ms` to bound it: the search stops once the budget is spent -- inside a
+child's local search too -- and returns the best schedule it has (`stop_reason` `"time_limit"`). It may stop
+earlier: after 50 generations without a better schedule (`"no_improvement"`). To spend the whole budget, set
+`stagnation_limit` to 0 and `max_generations` higher than the time reaches. Lowering `local_search_steps` (0
+turns it off) makes every generation cheaper.
 
 #### Errors
 

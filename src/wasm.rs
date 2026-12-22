@@ -1716,6 +1716,11 @@ fn default_local_search_steps() -> i128 {
     60
 }
 
+/// What the GA runner uses when nothing is said.
+fn default_jobshop_stagnation() -> i128 {
+    50
+}
+
 fn default_mutation_rate() -> f64 {
     0.1
 }
@@ -1751,6 +1756,13 @@ struct JobShopGaConfig {
     #[serde(default = "default_local_search_steps", deserialize_with = "whole")]
     #[tsify(optional, type = "number")]
     local_search_steps: i128,
+    /// From 0: generations in a row without a better schedule after which the
+    /// search stops (`stop_reason` `"no_improvement"`), 0 never stopping it for
+    /// that. To spend a whole `time_limit_ms`, set 0 here and a
+    /// `max_generations` the time does not reach.
+    #[serde(default = "default_jobshop_stagnation", deserialize_with = "whole")]
+    #[tsify(optional, type = "number")]
+    stagnation_limit: i128,
     #[serde(default = "default_mutation_rate")]
     #[tsify(optional)]
     mutation_rate: f64,
@@ -1760,9 +1772,8 @@ struct JobShopGaConfig {
     #[tsify(type = "number | null")]
     seed: Option<i128>,
     /// Wall-clock budget in milliseconds, at least 1. Absent: none. The search stops
-    /// between two children once it is spent and returns the best schedule it has
-    /// (`stop_reason` `"time_limit"`); a child costs the population's local search, so on
-    /// a large problem the run can pass the budget by about that much.
+    /// once it is spent, inside a child's local search too, and returns the best
+    /// schedule it has (`stop_reason` `"time_limit"`).
     #[serde(default, deserialize_with = "optional_whole")]
     #[tsify(optional)]
     #[tsify(type = "number | null")]
@@ -1788,6 +1799,7 @@ impl Default for JobShopGaConfig {
             population_size: default_population_size(),
             max_generations: default_max_generations(),
             local_search_steps: default_local_search_steps(),
+            stagnation_limit: default_jobshop_stagnation(),
             mutation_rate: default_mutation_rate(),
             seed: None,
             time_limit_ms: None,
@@ -1924,6 +1936,7 @@ struct GaCounts {
     population_size: usize,
     max_generations: usize,
     local_search_steps: usize,
+    stagnation_limit: usize,
     seed: Option<u64>,
     time_limit_ms: Option<u64>,
 }
@@ -1937,6 +1950,7 @@ fn validate_ga_config(cfg: &JobShopGaConfig) -> Result<GaCounts, WireError> {
         population_size: count("ga_config.population_size", cfg.population_size, 2)?,
         max_generations: count("ga_config.max_generations", cfg.max_generations, 1)?,
         local_search_steps: count("ga_config.local_search_steps", cfg.local_search_steps, 0)?,
+        stagnation_limit: count("ga_config.stagnation_limit", cfg.stagnation_limit, 0)?,
         seed: cfg
             .seed
             .map(|seed| whole_in("ga_config.seed", seed, 0, u64::MAX.into()))
@@ -2255,6 +2269,7 @@ fn jobshop(input: &JobShopInput) -> Result<JobShopOutput, WireError> {
     let mut config = GaConfig::default()
         .with_population_size(counts.population_size)
         .with_max_generations(counts.max_generations)
+        .with_stagnation_limit(counts.stagnation_limit)
         .with_mutation_rate(input.ga_config.mutation_rate)
         .with_elite_ratio(elite_ratio)
         .with_parallel(false); // WASM is single-threaded
@@ -3529,6 +3544,7 @@ mod tests {
             num_machines: Some(3),
             ga_config: JobShopGaConfig {
                 local_search_steps: 20,
+                stagnation_limit: 50,
                 population_size: 20,
                 max_generations: 30,
                 mutation_rate: 0.1,
@@ -3735,6 +3751,7 @@ mod tests {
             num_machines: Some(2),
             ga_config: JobShopGaConfig {
                 local_search_steps: 20,
+                stagnation_limit: 50,
                 population_size: 20,
                 max_generations,
                 mutation_rate: 0.1,
@@ -3749,6 +3766,20 @@ mod tests {
         assert_eq!(stop(2, 2), StopReason::IterationLimit);
         assert_eq!(stop(2, 100_000), StopReason::NoImprovement);
         assert_eq!(stop(0, 2), StopReason::Completed);
+        // Without the stall rule the generation budget ends it, or the clock.
+        let mut on = input(2, 200);
+        on.ga_config.stagnation_limit = 0;
+        let answer = jobshop(&on).expect("solved");
+        assert_eq!(answer.stop_reason, StopReason::IterationLimit);
+        assert_eq!(answer.generations, 200);
+        on.ga_config.max_generations = i128::from(u32::MAX);
+        on.ga_config.time_limit_ms = Some(50);
+        let answer = jobshop(&on).expect("solved");
+        assert_eq!(answer.stop_reason, StopReason::TimeLimit);
+        on.ga_config.stagnation_limit = -1;
+        let refused = jobshop(&on).expect_err("below 0");
+        assert_eq!(refused.code(), "parameter_out_of_range");
+        assert_eq!(refused.fields["parameter"], "ga_config.stagnation_limit");
     }
 
     #[test]
@@ -3811,6 +3842,7 @@ mod tests {
             num_machines: Some(2),
             ga_config: JobShopGaConfig {
                 local_search_steps: 20,
+                stagnation_limit: 50,
                 population_size: 20,
                 max_generations: 30,
                 mutation_rate: 0.1,
@@ -4187,6 +4219,7 @@ mod tests {
         // We test via validate_ga_config since solve_jobshop requires JsValue (WASM).
         let cfg = JobShopGaConfig {
             local_search_steps: 20,
+            stagnation_limit: 50,
             population_size: 0,
             max_generations: 10,
             mutation_rate: 0.1,
@@ -4221,6 +4254,7 @@ mod tests {
             num_machines: Some(1),
             ga_config: JobShopGaConfig {
                 local_search_steps: 20,
+                stagnation_limit: 50,
                 population_size: 4,
                 max_generations: 5,
                 mutation_rate: 0.1,
@@ -4872,6 +4906,7 @@ mod whole_number_tests {
                 local_search_steps: 60,
                 seed: Some(42),
                 time_limit_ms: None,
+                stagnation_limit: 50,
             }
         );
         assert_eq!(
@@ -4882,6 +4917,7 @@ mod whole_number_tests {
                 local_search_steps: 60,
                 seed: None,
                 time_limit_ms: None,
+                stagnation_limit: 50,
             }
         );
         assert!(jobshop_with(json!({ "num_machines": 3, "ga_config": { "seed": null } })).is_ok());

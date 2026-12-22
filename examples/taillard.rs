@@ -21,7 +21,9 @@
 //! algorithm (`SchedulingGaProblem` with `GaRunner`: makespan only, population
 //! 50, 200 generations, seed 1). `GA@<ms>` gives it a time limit instead of the
 //! generation budget, e.g. `GA@10000`; `GA:<n>` sets the local search's swaps
-//! per improved chromosome (`GA:0` turns it off), e.g. `GA:5@10000`.
+//! per improved chromosome (`GA:0` turns it off), e.g. `GA:5@10000`. `GA#<seed>`
+//! runs it with that seed, e.g. `GA#2@10000`, and `GA!@<ms>` until the time
+//! limit rather than until 50 generations bring nothing better.
 //! `CP@<ms>` solves the instance exactly (`ScheduleCpBuilder` with
 //! u-metaheur's `BranchAndBoundSolver`) within that time limit (default
 //! 10 000 ms); the `status` column says whether the search proved its
@@ -107,24 +109,55 @@ fn read(path: &std::path::Path) -> Problem {
     Problem::new(tasks, resources).expect("a valid instance")
 }
 
-/// The GA on makespan alone (no due dates here), population 50, seed 1;
-/// 200 generations, or as many as fit in `time_limit_ms`.
-fn genetic(
-    problem: &Problem,
+/// A `GA` entry: `GA[!][:<swaps>][#<seed>][@<ms>]`.
+#[derive(Default)]
+struct Ga {
     local_search_steps: Option<usize>,
+    seed: Option<u64>,
     time_limit_ms: Option<u64>,
-) -> u_schedule::models::Schedule {
+    /// `!`: no stop for a stall, so the time limit ends the run.
+    to_the_limit: bool,
+}
+
+impl Ga {
+    /// Reads what follows `GA`.
+    fn read(options: &str) -> Self {
+        let (options, limit) = options.split_once('@').unwrap_or((options, ""));
+        let (options, seed) = options.split_once('#').unwrap_or((options, ""));
+        let (bang, steps) = options.split_once(':').unwrap_or((options, ""));
+        assert!(
+            bang.is_empty() || bang == "!",
+            "GA[!][:<swaps>][#<seed>][@<ms>]"
+        );
+        let number = |text: &str| {
+            (!text.is_empty()).then(|| text.parse::<u64>().expect("a whole number in a GA entry"))
+        };
+        Self {
+            local_search_steps: number(steps).map(|n| n as usize),
+            seed: number(seed),
+            time_limit_ms: number(limit),
+            to_the_limit: bang == "!",
+        }
+    }
+}
+
+/// The GA on makespan alone (no due dates here), population 50, seed 1 unless
+/// given; 200 generations, or as many as fit in the time limit.
+fn genetic(problem: &Problem, settings: &Ga) -> u_schedule::models::Schedule {
     let mut ga = SchedulingGaProblem::new(problem)
         .with_tardiness_weight(0.0)
         .expect("a weight in [0, 1]");
-    if let Some(steps) = local_search_steps {
+    if let Some(steps) = settings.local_search_steps {
         ga = ga.with_local_search_steps(steps);
     }
     let mut config = GaConfig::default()
         .with_population_size(50)
         .with_max_generations(200)
-        .with_seed(1);
-    if let Some(ms) = time_limit_ms {
+        .with_seed(settings.seed.unwrap_or(1));
+    if settings.to_the_limit {
+        config = config.with_stagnation_limit(0);
+    }
+    if let Some(ms) = settings.time_limit_ms {
         config = config
             .with_max_generations(usize::MAX)
             .with_time_limit_ms(ms);
@@ -249,23 +282,12 @@ fn main() {
                     let limit = cp
                         .strip_prefix("+CP@")
                         .map_or(10_000, |ms| ms.parse().expect("GA+CP@<milliseconds>"));
-                    let seed = genetic(&problem, None, None);
+                    let seed = genetic(&problem, &Ga::default());
                     let (schedule, s) = exact(&problem, limit, Some(&seed));
                     status = s;
                     schedule
                 }
-                Some(options) => {
-                    let (steps, limit) = options
-                        .split_once('@')
-                        .map_or((options, ""), |(s, ms)| (s, ms));
-                    genetic(
-                        &problem,
-                        steps
-                            .strip_prefix(':')
-                            .map(|n| n.parse().expect("GA:<swaps>")),
-                        (!limit.is_empty()).then(|| limit.parse().expect("GA@<milliseconds>")),
-                    )
-                }
+                Some(options) => genetic(&problem, &Ga::read(options)),
                 None => SimpleScheduler::new()
                     .with_rule_engine(engine(rule))
                     .schedule(&problem, 0),
