@@ -8,6 +8,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+## [0.38.0] - 2026-12-22
+
 ### Added
 
 - **Breaking:** `Activity::predecessor_lags` (`with_predecessor_lag(id, lag_ms)`): the least time between a
