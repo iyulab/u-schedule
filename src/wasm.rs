@@ -633,6 +633,34 @@ fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
         .map_err(|e| js_err(WireError::internal(e.to_string())))
 }
 
+/// What an argument is to the request, which decides how a refusal names a
+/// place inside it. Every reason names one place the same way.
+#[derive(Clone, Copy)]
+enum Arg {
+    /// An object whose fields are the request's own: a place is named from the
+    /// field down (`jobs[0].id`).
+    Request(&'static str),
+    /// One part of the request -- an array, a record beside the others: a place
+    /// is named from the argument down (`design[1]`, `reference.m`).
+    Part(&'static str),
+}
+
+impl Arg {
+    fn name(self) -> &'static str {
+        match self {
+            Arg::Request(name) | Arg::Part(name) => name,
+        }
+    }
+
+    /// What the path to a place inside the argument starts from.
+    fn root(self) -> &'static str {
+        match self {
+            Arg::Request(_) => "",
+            Arg::Part(name) => name,
+        }
+    }
+}
+
 /// A NaN or ±Infinity found in a JS argument, and where it sits.
 ///
 /// JSON has no non-finite numbers, so on the way to the wire schema
@@ -640,8 +668,8 @@ fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
 /// the wrong type. [`find_non_finite`] looks before that happens, so the
 /// refusal names the real reason and the place.
 struct NonFinite {
-    /// The argument's name, then `.key` and `[i]` steps down to the array or
-    /// field that holds the number.
+    /// Where the number sits: `.key` and `[i]` steps down from [`Arg::root`] to
+    /// the array or field that holds it.
     parameter: String,
     /// The number's position, when it is an array element.
     index: Option<usize>,
@@ -667,6 +695,15 @@ impl NonFinite {
     /// `parameter` and `index` (`null` when the number is not an array element).
     fn fields(&self) -> serde_json::Value {
         serde_json::json!({ "parameter": self.parameter, "index": self.index })
+    }
+}
+
+/// The name of the field `key` of the object at `path`.
+fn field_path(path: &str, key: &str) -> String {
+    if path.is_empty() {
+        key.to_string()
+    } else {
+        format!("{path}.{key}")
     }
 }
 
@@ -707,7 +744,7 @@ fn find_non_finite(value: &JsValue, parameter: &str, allow_nan: bool) -> Option<
     for entry in js_sys::Object::entries(object).iter() {
         let pair: js_sys::Array = wasm_bindgen::JsCast::unchecked_into(entry);
         let key = pair.get(0).as_string().unwrap_or_default();
-        let inner = find_non_finite(&pair.get(1), &format!("{parameter}.{key}"), allow_nan);
+        let inner = find_non_finite(&pair.get(1), &field_path(parameter, &key), allow_nan);
         if inner.is_some() {
             return inner;
         }
@@ -717,7 +754,8 @@ fn find_non_finite(value: &JsValue, parameter: &str, allow_nan: bool) -> Option<
 
 /// Deserialize a native JS value, rejecting JSON strings with an actionable
 /// message and prefixing the offending parameter name to any serde error.
-fn from_js<T: serde::de::DeserializeOwned>(value: JsValue, param: &str) -> Result<T, JsValue> {
+fn from_js<T: serde::de::DeserializeOwned>(value: JsValue, arg: Arg) -> Result<T, JsValue> {
+    let param = arg.name();
     let refuse = |message: String| js_err(WireError::malformed_input(param, message));
     if value.as_string().is_some() {
         return Err(refuse(format!(
@@ -725,7 +763,10 @@ fn from_js<T: serde::de::DeserializeOwned>(value: JsValue, param: &str) -> Resul
              pass the value directly, not JSON.stringify(...)"
         )));
     }
-    if let Some(found) = find_non_finite(&value, param, false) {
+    if let Some(mut found) = find_non_finite(&value, arg.root(), false) {
+        if found.parameter.is_empty() {
+            found.parameter.push_str(param);
+        }
         return Err(js_err(WireError::new(
             Code::ValueNotFinite,
             found.message(),
@@ -737,7 +778,7 @@ fn from_js<T: serde::de::DeserializeOwned>(value: JsValue, param: &str) -> Resul
     // through serde_json::Value so the strict wire schema is enforced.
     let json: serde_json::Value =
         serde_wasm_bindgen::from_value(value).map_err(|e| refuse(format!("{param}: {e}")))?;
-    from_json(json, param).map_err(js_err)
+    from_json(json, arg).map_err(js_err)
 }
 
 /// The half of [`from_js`] that enforces the wire schema, apart from the
@@ -745,10 +786,11 @@ fn from_js<T: serde::de::DeserializeOwned>(value: JsValue, param: &str) -> Resul
 /// JS caller does. A refusal names where it stopped: see [`failure_site`].
 fn from_json<T: serde::de::DeserializeOwned>(
     json: serde_json::Value,
-    param: &str,
+    arg: Arg,
 ) -> Result<T, WireError> {
+    let param = arg.name();
     serde_path_to_error::deserialize(json).map_err(|e| {
-        let (parameter, index) = failure_site(param, e.path());
+        let (parameter, index) = failure_site(arg, e.path());
         let mut err =
             WireError::malformed_input(&parameter, format!("{param}: {}: {}", e.path(), e.inner()));
         if let Some(i) = index {
@@ -758,13 +800,13 @@ fn from_json<T: serde::de::DeserializeOwned>(
     })
 }
 
-/// Where in the argument `param` a request stopped deserializing, as the
+/// Where in the argument `arg` a request stopped deserializing, as the
 /// refusal reports it: the field (`design[1]`, `points[0].y`) and, when the
 /// failure sits in an array, its position there -- the same `parameter` /
 /// `index` a number array read element by element reports. Without it a
 /// `null` three levels down was "invalid type: null, expected f64" with no
 /// way to say which row (the gap `read_numbers` closed for bare arrays).
-fn failure_site(param: &str, path: &serde_path_to_error::Path) -> (String, Option<usize>) {
+fn failure_site(arg: Arg, path: &serde_path_to_error::Path) -> (String, Option<usize>) {
     use serde_path_to_error::Segment;
     let segments: Vec<&Segment> = path.iter().collect();
     let index = segments.iter().rev().find_map(|s| match s {
@@ -776,23 +818,19 @@ fn failure_site(param: &str, path: &serde_path_to_error::Path) -> (String, Optio
         Some(Segment::Seq { .. }) => &segments[..segments.len() - 1],
         _ => &segments[..],
     };
-    let mut name = String::new();
+    let mut name = arg.root().to_string();
     for segment in named {
         match segment {
             Segment::Seq { index } => name.push_str(&format!("[{index}]")),
             Segment::Map { key } | Segment::Enum { variant: key } => {
-                if !name.is_empty() {
-                    name.push('.');
-                }
-                name.push_str(key);
+                name = field_path(&name, key);
             }
             Segment::Unknown => name.push_str(".?"),
         }
     }
-    // A top-level array argument (`data[1][2]`) or a failure at the root
-    // (a missing field) is named by the argument itself.
-    if name.is_empty() || name.starts_with('[') {
-        name.insert_str(0, param);
+    // A failure at the root (a missing field) is named by the argument itself.
+    if name.is_empty() {
+        name.push_str(arg.name());
     }
     (name, index)
 }
@@ -1230,7 +1268,7 @@ fn build_engine(rule: &str, config: &ScheduleConfig) -> Result<RuleEngine, WireE
         "LWKR" => engine.with_rule(rules::Lwkr),
         "MWKR" => engine.with_rule(rules::Mwkr),
         "PRIORITY" => engine.with_rule(rules::Priority),
-        other => return Err(WireError::unknown_option("rule", other, &RULES)),
+        other => return Err(WireError::unknown_option("config.rule", other, &RULES)),
     };
     if config.atc_k.is_some() && !rule_reads(rule, "atc_k") {
         let readers: Vec<&str> = RULES
@@ -1360,9 +1398,9 @@ fn compute_utilization(
 /// identical to the original single-machine implementation.
 #[wasm_bindgen(unchecked_return_type = "ScheduleOutput")]
 pub fn run_schedule(
-    #[wasm_bindgen(unchecked_param_type = "ScheduleInput")] jobs: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "ScheduleInput")] input: JsValue,
 ) -> Result<JsValue, JsValue> {
-    let input: ScheduleInput = from_js(jobs, "jobs")?;
+    let input: ScheduleInput = from_js(input, Arg::Request("input"))?;
     to_js(&schedule_jobs(&input).map_err(js_err)?)
 }
 
@@ -1509,12 +1547,12 @@ struct SearchOutput {
 /// `code` (see the README's *Errors*).
 #[wasm_bindgen(unchecked_return_type = "SearchOutput")]
 pub fn search_schedule(
-    #[wasm_bindgen(unchecked_param_type = "ScheduleInput")] jobs: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "ScheduleInput")] input: JsValue,
     #[wasm_bindgen(unchecked_optional_param_type = "SearchConfig | null")] search: Option<JsValue>,
 ) -> Result<JsValue, JsValue> {
-    let input: ScheduleInput = from_js(jobs, "jobs")?;
+    let input: ScheduleInput = from_js(input, Arg::Request("input"))?;
     let config: SearchConfig = match search {
-        Some(s) if !s.is_null() && !s.is_undefined() => from_js(s, "search")?,
+        Some(s) if !s.is_null() && !s.is_undefined() => from_js(s, Arg::Part("search"))?,
         _ => SearchConfig::default(),
     };
     to_js(&search_jobs(&input, &config).map_err(js_err)?)
@@ -2166,7 +2204,7 @@ fn jobshop_problem(input: &JobShopInput) -> Result<Problem, WireError> {
 pub fn solve_jobshop(
     #[wasm_bindgen(unchecked_param_type = "JobShopInput")] problem: JsValue,
 ) -> Result<JsValue, JsValue> {
-    let input: JobShopInput = from_js(problem, "problem")?;
+    let input: JobShopInput = from_js(problem, Arg::Request("problem"))?;
     to_js(&jobshop(&input).map_err(js_err)?)
 }
 
@@ -2475,7 +2513,7 @@ struct JobShopCheckOutput {
 pub fn check_jobshop(
     #[wasm_bindgen(unchecked_param_type = "JobShopCheckInput")] input: JsValue,
 ) -> Result<JsValue, JsValue> {
-    let input: JobShopCheckInput = from_js(input, "input")?;
+    let input: JobShopCheckInput = from_js(input, Arg::Request("input"))?;
     to_js(&check_jobshop_input(&input).map_err(js_err)?)
 }
 
@@ -3412,7 +3450,7 @@ mod tests {
         )
         .expect_err("FIFO is spelled FCFS here");
         assert_eq!(rule.code(), "unknown_option");
-        assert_eq!(rule.fields["parameter"], "rule");
+        assert_eq!(rule.fields["parameter"], "config.rule");
         assert_eq!(rule.fields["got"], "FIFO");
 
         let crossover = parse_crossover("OX").expect_err("unknown crossover");
@@ -4609,7 +4647,7 @@ mod path_tests {
                 { "id": "a", "processing_time": 3.0 },
                 { "id": "b", "processing_time": "three" }
             ] }),
-            "jobs",
+            super::Arg::Request("input"),
         )
         .err()
         .expect("a string is not a number");
@@ -4638,7 +4676,7 @@ mod whole_number_tests {
             "jobs": [{ "id": "a", "processing_time": 1.0 }, { "id": "b", "processing_time": 2.0 }],
             "config": config,
         });
-        schedule_jobs(&from_json::<ScheduleInput>(input, "jobs")?)
+        schedule_jobs(&from_json::<ScheduleInput>(input, Arg::Request("input"))?)
     }
 
     fn jobshop_with(extra: serde_json::Value) -> Result<JobShopOutput, WireError> {
@@ -4655,7 +4693,7 @@ mod whole_number_tests {
                 _ => input[key] = value.clone(),
             }
         }
-        jobshop(&from_json::<JobShopInput>(input, "problem")?)
+        jobshop(&from_json::<JobShopInput>(input, Arg::Request("problem"))?)
     }
 
     /// `n` jobs of four steps on six machines: a run of many generations takes far longer than
@@ -4700,8 +4738,9 @@ mod whole_number_tests {
             json!({ "population_size": 30, "max_generations": 100_000, "seed": 1, "time_limit_ms": 300 }),
         );
         let started = std::time::Instant::now();
-        let out = jobshop(&from_json::<JobShopInput>(limited, "problem").expect("input"))
-            .expect("solved");
+        let out =
+            jobshop(&from_json::<JobShopInput>(limited, Arg::Request("problem")).expect("input"))
+                .expect("solved");
         let took = started.elapsed();
         assert_eq!(out.stop_reason, StopReason::TimeLimit);
         assert!(
@@ -4715,8 +4754,9 @@ mod whole_number_tests {
             6,
             json!({ "population_size": 6, "max_generations": 3, "seed": 1 }),
         );
-        let out = jobshop(&from_json::<JobShopInput>(unlimited, "problem").expect("input"))
-            .expect("solved");
+        let out =
+            jobshop(&from_json::<JobShopInput>(unlimited, Arg::Request("problem")).expect("input"))
+                .expect("solved");
         assert_eq!(out.stop_reason, StopReason::IterationLimit);
         assert_eq!(out.generations, 3);
     }
@@ -4821,7 +4861,7 @@ mod whole_number_tests {
 
         let config: JobShopGaConfig = from_json(
             json!({ "population_size": 3, "max_generations": 1, "seed": 42 }),
-            "ga_config",
+            Arg::Part("ga_config"),
         )
         .expect("whole numbers");
         assert_eq!(
@@ -4913,7 +4953,7 @@ mod engine_card_tests {
         let s = Schemas::new();
         s.op(
             "run_schedule",
-            vec![arg("jobs", s.of::<ScheduleInput>())],
+            vec![arg("input", s.of::<ScheduleInput>())],
             s.of::<ScheduleOutput>(),
         );
         s.op(
@@ -4930,7 +4970,7 @@ mod engine_card_tests {
         s.op(
             "search_schedule",
             vec![
-                arg("jobs", s.of::<ScheduleInput>()),
+                arg("input", s.of::<ScheduleInput>()),
                 optional("search", s.of::<Option<SearchConfig>>()),
             ],
             s.of::<SearchOutput>(),

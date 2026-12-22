@@ -92,7 +92,7 @@ ok(check.feasible === false && check.violations.some((v) => v.code === 'duration
 
 // A refusal is an Error carrying `code` and the fields behind it.
 let e = refusal(() => m.run_schedule({ jobs, config: { rule: 'XYZ' } }))
-ok(isRefusal(e, 'unknown_option') && e.parameter === 'rule' && e.got === 'XYZ' && e.expected.includes('FCFS'), `an unknown rule: ${show(e)}`)
+ok(isRefusal(e, 'unknown_option') && e.parameter === 'config.rule' && e.got === 'XYZ' && e.expected.includes('FCFS'), `an unknown rule: ${show(e)}`)
 for (const got of [-1, 0]) {
   e = refusal(() => m.run_schedule({ jobs, config: { rule: 'FCFS', num_machines: got } }))
   ok(isRefusal(e, 'parameter_out_of_range') && e.parameter === 'config.num_machines' && e.min === 1 && e.max === null && e.got === got,
@@ -107,7 +107,11 @@ e = refusal(() => m.run_schedule({ jobs: [{ id: 'a', processing_time: 1, weight:
 ok(isRefusal(e, 'parameter_out_of_range') && e.parameter === 'weight' && e.min === null && e.exclusive_min === 0 &&
   e.got === 0 && e.id === 'a' && e.index === 0, `weight 0: ${show(e)}`)
 e = refusal(() => m.run_schedule({ jobs: [{ id: 'a', processing_time: NaN }], config: { rule: 'FCFS' } }))
-ok(isRefusal(e, 'value_not_finite') && e.parameter.endsWith('jobs[0].processing_time'), `a NaN time: ${show(e)}`)
+ok(isRefusal(e, 'value_not_finite') && e.parameter === 'jobs[0].processing_time', `a NaN time: ${show(e)}`)
+for (const [value, code] of [[NaN, 'value_not_finite'], [null, 'malformed_input']]) {
+  e = refusal(() => m.search_schedule({ jobs }, { tardiness_weight: value }))
+  ok(isRefusal(e, code) && e.parameter === 'search.tardiness_weight', `search tardiness_weight ${value}: ${show(e)}`)
+}
 e = refusal(() => m.run_schedule({ jobs: [{ id: 'a', processing_time: null }], config: { rule: 'FCFS' } }))
 ok(isRefusal(e, 'malformed_input') && e.parameter === 'jobs[0].processing_time', `a null time is not read as 0: ${show(e)}`)
 e = refusal(() => m.run_schedule({ jobs: [{ id: 'a', processing_time: 1 }, { id: 'a', processing_time: 2 }], config: { rule: 'FCFS' } }))

@@ -1059,14 +1059,14 @@
     },
     "run_schedule.input": {
       "additionalProperties": false,
-      "description": "The arguments of run_schedule(jobs), by name; the WebAssembly function takes them in that order.",
+      "description": "The arguments of run_schedule(input), by name; the WebAssembly function takes them in that order.",
       "properties": {
-        "jobs": {
+        "input": {
           "$ref": "#/$defs/ScheduleInput"
         }
       },
       "required": [
-        "jobs"
+        "input"
       ],
       "type": "object"
     },
@@ -1075,9 +1075,9 @@
     },
     "search_schedule.input": {
       "additionalProperties": false,
-      "description": "The arguments of search_schedule(jobs, search), by name; the WebAssembly function takes them in that order.",
+      "description": "The arguments of search_schedule(input, search), by name; the WebAssembly function takes them in that order.",
       "properties": {
-        "jobs": {
+        "input": {
           "$ref": "#/$defs/ScheduleInput"
         },
         "search": {
@@ -1092,7 +1092,7 @@
         }
       },
       "required": [
-        "jobs"
+        "input"
       ],
       "type": "object"
     },

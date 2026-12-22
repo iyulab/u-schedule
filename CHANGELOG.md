@@ -22,6 +22,14 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
   after the job's previous operation ends. Refused on a job's first operation and beside an `overlap`
   (`invalid_option`, `parameter: "min_lag"`).
 
+### Changed
+
+- WebAssembly refusals name one place one way, whatever the reason: `parameter` is the path from the request's own
+  fields (`jobs[0].processing_time`, `config.rule`), and from `search` in the second argument of `search_schedule`.
+  `value_not_finite` put the argument's name in front (`jobs.jobs[0].processing_time`), `malformed_input` left `search`
+  out, and an unknown rule was `rule`. The first parameter of `run_schedule` and `search_schedule` is declared as
+  `input`, as the README calls it.
+
 ## [0.37.1] - 2026-12-19
 
 ### Fixed
