@@ -66,8 +66,8 @@ impl SchedulingGaProblem {
             }
         }
         for (a, predecessors) in self.predecessors.iter().enumerate() {
-            for &p in predecessors {
-                links.waiting_on[p].push(a);
+            for &(p, lag) in predecessors {
+                links.waiting_on[p].push((a, lag));
             }
         }
         // The machine sequences the order gives.
@@ -238,14 +238,15 @@ impl SchedulingGaProblem {
                 .max(
                     self.predecessors[a]
                         .iter()
-                        .map(|&p| placed.end[p])
+                        .map(|&(p, lag)| placed.end[p] + lag)
                         .max()
                         .unwrap_or(0),
                 );
             let rest = links.task_succ[a]
+                .map(|succ| (succ, 0))
                 .into_iter()
                 .chain(links.waiting_on[a].iter().copied())
-                .map(after)
+                .map(|(succ, lag)| lag + after(succ))
                 .max()
                 .unwrap_or(0);
             for candidate in &self.activities[a].candidates {
@@ -311,8 +312,9 @@ impl SchedulingGaProblem {
             tail[a] = [machine_succ[a], links.task_succ[a]]
                 .into_iter()
                 .flatten()
+                .map(|succ| (succ, 0))
                 .chain(links.waiting_on[a].iter().copied())
-                .map(|succ| placed.end[succ] - placed.start[succ] + tail[succ])
+                .map(|(succ, lag)| lag + placed.end[succ] - placed.start[succ] + tail[succ])
                 .max()
                 .unwrap_or(0);
         }
@@ -348,11 +350,11 @@ impl SchedulingGaProblem {
         loop {
             let r = ix.resource[a].expect("a placed activity has a resource");
             let machine_pred = position[a].checked_sub(1).map(|i| seq[r][i]);
-            // A predecessor in another task that ends where this one starts.
+            // A predecessor whose end, with its lag, is where this one starts.
             let waited_for = self.predecessors[a]
                 .iter()
-                .copied()
-                .find(|&p| placed.end[p] == placed.start[a]);
+                .find(|&&(p, lag)| placed.end[p] + lag == placed.start[a])
+                .map(|&(p, _)| p);
             let next = match (machine_pred, links.task_pred[a]) {
                 (Some(m), _) if placed.end[m] == placed.start[a] => m,
                 (_, Some(t))
@@ -542,7 +544,7 @@ impl SchedulingGaProblem {
                 .max(
                     self.predecessors[a]
                         .iter()
-                        .map(|&p| placed.end[p])
+                        .map(|&(p, lag)| placed.end[p] + lag)
                         .max()
                         .unwrap_or(0),
                 );
@@ -551,7 +553,7 @@ impl SchedulingGaProblem {
             let successors = [machine_succ[a], links.task_succ[a]]
                 .into_iter()
                 .flatten()
-                .chain(links.waiting_on[a].iter().copied());
+                .chain(links.waiting_on[a].iter().map(|&(succ, _)| succ));
             for succ in successors {
                 waiting[succ] -= 1;
                 if waiting[succ] == 0 {
@@ -625,12 +627,12 @@ impl Move {
     }
 }
 
-/// The neighbours of each activity in its task, and the activities of other
-/// tasks that wait for it.
+/// The neighbours of each activity in its task, and the activities that name
+/// it a predecessor, each with its lag.
 struct Links {
     task_pred: Vec<Option<usize>>,
     task_succ: Vec<Option<usize>>,
-    waiting_on: Vec<Vec<usize>>,
+    waiting_on: Vec<Vec<(usize, i64)>>,
 }
 
 /// What timing a set of sequences needs, kept between timings.

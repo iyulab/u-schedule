@@ -844,7 +844,7 @@ fn check_precedence(
         }
         for activity in &task.activities {
             for pred in &activity.predecessors {
-                out.extend(end_to_start(pred, &activity.id, 0));
+                out.extend(end_to_start(pred, &activity.id, activity.lag_after(pred)));
             }
         }
     }

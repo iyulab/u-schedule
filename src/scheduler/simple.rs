@@ -458,7 +458,11 @@ impl SimpleScheduler {
                     for predecessor in &activity.predecessors {
                         match settled.get(predecessor.as_str()) {
                             None => waits = true,
-                            Some(end) => ready[i] = ready[i].max(end.unwrap_or(i64::MIN)),
+                            Some(Some(end)) => {
+                                ready[i] = ready[i].max(end + activity.lag_after(predecessor));
+                            }
+                            // Left unplaced: there is no end to wait for.
+                            Some(None) => {}
                         }
                     }
                     if waits {

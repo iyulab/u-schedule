@@ -30,6 +30,9 @@ use crate::Problem;
 /// `NoOverlap` over an activity or a constraint of another kind. Otherwise
 /// that solver reports the model not searched (`SolverStatus::Unknown`).
 ///
+/// Time starts at 0 here. To plan from a later moment, release the tasks then
+/// ([`Task::with_release_time`](crate::models::Task::with_release_time)).
+///
 /// # Example
 /// ```
 /// use u_metaheur::cp::{BranchAndBoundSolver, SolverConfig, SolverStatus};
@@ -184,11 +187,16 @@ impl<'a> ScheduleCpBuilder<'a> {
             }
         }
 
-        // Predecessors in any task: each ends before the activity starts.
+        // Predecessors in any task: each ends before the activity starts, by
+        // its lag at least.
         for task in self.problem.tasks() {
             for activity in &task.activities {
                 for predecessor in &activity.predecessors {
-                    model.add_precedence(predecessor.clone(), activity.id.clone(), 0);
+                    model.add_precedence(
+                        predecessor.clone(),
+                        activity.id.clone(),
+                        activity.lag_after(predecessor),
+                    );
                 }
             }
         }
@@ -676,6 +684,39 @@ mod tests {
         );
         let at = |id: &str| schedule.assignment_for_activity(id).expect("placed");
         assert!(at("J2-1").start_ms >= at("J1-1").end_ms);
+    }
+
+    #[test]
+    fn a_predecessor_lag_is_the_delay_of_its_precedence() {
+        let on = |id: &str, seq: i32, machine: &str| {
+            Activity::new(id, "J", seq)
+                .with_process_time(1_000)
+                .with_requirement(
+                    ResourceRequirement::new("Machine").with_candidates(vec![machine.into()]),
+                )
+        };
+        let problem = crate::Problem::new(
+            vec![Task::new("J")
+                .with_activity(on("paint", 0, "A"))
+                .with_activity(on("pack", 1, "B").with_predecessor_lag("paint", 2_500))],
+            vec![Resource::new("A", "Machine"), Resource::new("B", "Machine")],
+        )
+        .expect("valid");
+        let (schedule, _) = ScheduleCpBuilder::new(&problem).solve(
+            &SimpleCpSolver::new(),
+            &SolverConfig::default(),
+            100_000,
+        );
+        let at = |id: &str| schedule.assignment_for_activity(id).expect("placed");
+        assert_eq!(at("pack").start_ms - at("paint").end_ms, 2_500);
+        // The exact solver takes it too, and proves the plan.
+        let (schedule, solution) = ScheduleCpBuilder::new(&problem).solve(
+            &u_metaheur::cp::BranchAndBoundSolver::new(),
+            &SolverConfig::default(),
+            100_000,
+        );
+        assert_eq!(solution.status, u_metaheur::cp::SolverStatus::Optimal);
+        assert_eq!(schedule.makespan_ms(), 4_500);
     }
 
     #[test]

@@ -575,6 +575,85 @@ proptest! {
     }
 }
 
+/// The [`arb_overlapping`] tasks with no overlaps, some steps waiting a random
+/// lag after the step before and some after a step of the task before.
+fn arb_lagged(calendar: bool) -> impl Strategy<Value = (Vec<Task>, Vec<Resource>)> {
+    let lag = prop::option::of(0..3_000i64);
+    let lags = prop::collection::vec((lag.clone(), lag), 16);
+    (arb_overlapping(calendar), lags).prop_map(|((mut tasks, resources), lags)| {
+        let before: Vec<Vec<String>> = tasks
+            .iter()
+            .map(|t| t.activities.iter().map(|a| a.id.clone()).collect())
+            .collect();
+        let mut lags = lags.into_iter();
+        for (i, task) in tasks.iter_mut().enumerate() {
+            for (k, act) in task.activities.iter_mut().enumerate() {
+                act.overlap = None;
+                let (own, other) = lags.next().expect("at most four tasks of four steps");
+                if let (Some(ms), true) = (own, k > 0) {
+                    *act = act
+                        .clone()
+                        .with_predecessor_lag(before[i][k - 1].clone(), ms);
+                }
+                if let (Some(ms), Some(p)) = (other, i.checked_sub(1)) {
+                    if let Some(id) = before[p].get(k) {
+                        *act = act.clone().with_predecessor_lag(id.clone(), ms);
+                    }
+                }
+            }
+        }
+        (tasks, resources)
+    })
+}
+
+/// Every lag kept, read off the assignments rather than asked of the checker.
+fn lags_kept(tasks: &[Task], s: &Schedule) -> bool {
+    tasks.iter().flat_map(|t| &t.activities).all(|a| {
+        a.predecessor_lags.iter().all(|(p, lag)| {
+            let end = s.assignment_for_activity(p).expect("placed").end_ms;
+            s.assignment_for_activity(&a.id).expect("placed").start_ms >= end + lag
+        })
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+    #[test]
+    fn dispatching_keeps_every_minimum_lag((tasks, resources) in arb_lagged(true)) {
+        let s = SimpleScheduler::new().schedule(&valid(&tasks, &resources), 0);
+        prop_assert!(s.violations.is_empty(), "violations: {:?}", s.violations);
+        prop_assert!(lags_kept(&tasks, &s));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn the_genetic_algorithm_keeps_every_minimum_lag(
+        (tasks, resources) in arb_lagged(false),
+        seed in 0..1_000u64,
+    ) {
+        use u_metaheur::ga::{GaConfig, GaRunner};
+        use u_schedule::ga::SchedulingGaProblem;
+        let problem = valid(&tasks, &resources);
+        let ga = SchedulingGaProblem::new(&problem);
+        let config = GaConfig::default()
+            .with_population_size(12)
+            .with_max_generations(6)
+            .with_seed(seed);
+        let best = GaRunner::run(&ga, &config).expect("a valid config").best;
+        for schedule in [ga.decode_semi_active(&best), ga.decode_active(&best)] {
+            prop_assert!(lags_kept(&tasks, &schedule));
+            let v = check_schedule(&schedule, &FeasibilityInput {
+                tasks: problem.tasks(),
+                resources: problem.resources(),
+                constraints: &[],
+            });
+            prop_assert!(v.is_empty(), "violations: {:?}", v);
+        }
+    }
+}
+
 /// Tasks of one to three steps, each on one or two of three machines (one
 /// with a break, one moving work on), some split, some overlapping the step
 /// before, some resumable.

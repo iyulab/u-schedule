@@ -75,6 +75,9 @@ impl ActivityInfo {
 ///
 /// Decodes chromosomes into schedules and evaluates fitness as makespan.
 ///
+/// Time starts at 0 here. To plan from a later moment, release the tasks then
+/// ([`Task::with_release_time`](crate::models::Task::with_release_time)).
+///
 /// # Example
 /// ```no_run
 /// use u_schedule::ga::{SchedulingGaProblem, ActivityInfo};
@@ -142,9 +145,11 @@ pub struct SchedulingGaProblem {
     /// the decoders read each activity's own duration without a lookup.
     timed: bool,
     /// Each activity's [`predecessors`](crate::models::Activity::predecessors)
-    /// in any task, as activity indices: a decoder places an activity only
-    /// once they are, and not before they end.
-    predecessors: Vec<Vec<usize>>,
+    /// in any task, as activity indices with the least time from the end of
+    /// each ([`predecessor_lags`](crate::models::Activity::predecessor_lags)):
+    /// a decoder places an activity only once they are, and not before they
+    /// end and the lag has passed.
+    predecessors: Vec<Vec<(usize, i64)>>,
     /// `resource id → index in resources`.
     resource_index: HashMap<String, usize>,
     /// The problem itself, which the dispatching seeds are scheduled on.
@@ -233,14 +238,14 @@ impl SchedulingGaProblem {
             .enumerate()
             .map(|(i, a)| (a.id.as_str(), i))
             .collect();
-        let predecessors: Vec<Vec<usize>> = problem
+        let predecessors: Vec<Vec<(usize, i64)>> = problem
             .tasks()
             .iter()
             .flat_map(|t| &t.activities)
             .map(|a| {
                 a.predecessors
                     .iter()
-                    .filter_map(|p| by_id.get(p.as_str()).copied())
+                    .filter_map(|p| Some((*by_id.get(p.as_str())?, a.lag_after(p))))
                     .collect()
             })
             .collect();
@@ -600,7 +605,7 @@ impl SchedulingGaProblem {
             let start = resource_available[r]
                 .max(self.arrival(view, ix, &placed, task_last[t], a, r, span))
                 .max(self.release_of(view, a))
-                .max(self.predecessors_end(a, &placed.end, &settled));
+                .max(self.predecessors_end(ix, a, &placed.end, &settled));
             let end = start + span;
             placed.put(a, start, end, setup);
             resource_available[r] = end;
@@ -636,7 +641,7 @@ impl SchedulingGaProblem {
                 .position(|&a| {
                     self.predecessors[a]
                         .iter()
-                        .all(|&p| taken[p] || !in_order[p])
+                        .all(|&(p, _)| taken[p] || !in_order[p])
                         && self.task_activities[self.task_of[a]]
                             .iter()
                             .take_while(|&&b| b != a)
@@ -651,13 +656,20 @@ impl SchedulingGaProblem {
         out
     }
 
-    /// When the last of `activity`'s predecessors in other tasks ends, of
-    /// those placed (`settled` and given a resource); 0 when none.
-    fn predecessors_end(&self, activity: usize, end: &[i64], settled: &[bool]) -> i64 {
+    /// The earliest `activity`'s predecessors let it start: the last of their
+    /// ends, each with its lag, of those placed (`settled` and given a
+    /// resource); 0 when none.
+    fn predecessors_end(
+        &self,
+        ix: &Indexed,
+        activity: usize,
+        end: &[i64],
+        settled: &[bool],
+    ) -> i64 {
         self.predecessors[activity]
             .iter()
-            .filter(|&&p| settled[p])
-            .map(|&p| end[p])
+            .filter(|&&(p, _)| settled[p] && ix.resource[p].is_some())
+            .map(|&(p, lag)| end[p] + lag)
             .max()
             .unwrap_or(0)
     }
@@ -702,7 +714,7 @@ impl SchedulingGaProblem {
                         continue;
                     };
                     // It waits for its predecessors in other tasks.
-                    if !self.predecessors[a].iter().all(|&p| settled[p]) {
+                    if !self.predecessors[a].iter().all(|&(p, _)| settled[p]) {
                         break;
                     }
                     let setup = self.setup_of(view, ix, a, r, last_task[r]);
@@ -711,7 +723,7 @@ impl SchedulingGaProblem {
                     let start = resource_available[r]
                         .max(self.arrival(view, ix, &placed, task_last[t], a, r, span))
                         .max(self.release_of(view, a))
-                        .max(self.predecessors_end(a, &placed.end, &settled));
+                        .max(self.predecessors_end(ix, a, &placed.end, &settled));
                     candidates.push(Candidate {
                         activity: a,
                         resource: r,
@@ -1287,6 +1299,13 @@ mod tests {
                 task.activities[k]
                     .predecessors
                     .push(format!("J{}_{p}", j - 1));
+                // Half of them with a time lag, which the timing counts too.
+                if rng.random_bool(0.5) {
+                    let lag = rng.random_range(0..3_000);
+                    task.activities[k]
+                        .predecessor_lags
+                        .insert(format!("J{}_{p}", j - 1), lag);
+                }
             }
             let ga = SchedulingGaProblem::new(&valid(&tasks, &resources))
                 .with_tardiness_weight(0.0)
