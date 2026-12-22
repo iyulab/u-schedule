@@ -163,6 +163,34 @@ mod tests {
     }
 
     #[test]
+    fn a_lag_is_at_least_0_and_after_a_predecessor() {
+        use crate::validation::ValidationErrorKind as K;
+        let mut stray = Activity::new("b", "J", 2)
+            .with_process_time(1)
+            .with_predecessor_lag("a", -5);
+        stray.predecessor_lags.insert("z".into(), 10);
+        let tasks = vec![Task::new("J")
+            .with_activity(Activity::new("a", "J", 1).with_process_time(1))
+            .with_activity(stray)];
+        let errors = Problem::new(tasks, vec![]).expect_err("two faults");
+        let kinds: Vec<&K> = errors.iter().map(|e| &e.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                &K::NegativePredecessorLag {
+                    activity: "b".into(),
+                    predecessor: "a".into(),
+                    lag_ms: -5
+                },
+                &K::LagWithoutPredecessor {
+                    activity: "b".into(),
+                    predecessor: "z".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn a_split_takes_at_least_one_part_and_no_negative_sizes() {
         use crate::models::Split;
         use crate::validation::ValidationErrorKind as K;

@@ -66,6 +66,22 @@ pub struct Activity {
     pub resource_requirements: Vec<ResourceRequirement>,
     /// IDs of activities that must complete before this one starts.
     pub predecessors: Vec<String>,
+    /// The least time (ms, `>= 0`) between a predecessor's end and this
+    /// activity's start, by predecessor id -- a minimum time lag: drying,
+    /// cooling, a transfer that takes no resource. It is elapsed time: it
+    /// passes on the clock, through breaks and closed hours alike. Each key is
+    /// one of [`predecessors`](Self::predecessors); one without an entry has
+    /// no lag. The previous step of the task may be listed as a predecessor
+    /// to give it one; a transport time from that step's resources
+    /// ([`Resource::transport_ms`]) passes during the lag, not after it, and
+    /// an [`overlap`](Self::overlap) with a step that is also a predecessor
+    /// is bounded by both.
+    ///
+    /// # Reference
+    /// Bartusch, Möhring & Radermacher (1988), generalized precedence
+    /// relations (minimum end-to-start time lags).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub predecessor_lags: BTreeMap<String, i64>,
     /// How this activity overlaps the previous step of its task (the one of
     /// the next lower [`sequence`](Self::sequence)) — it may start before
     /// that step ends. `None`: it starts once the previous step ends.
@@ -94,6 +110,7 @@ impl Activity {
             calendar: None,
             resource_requirements: Vec::new(),
             predecessors: Vec::new(),
+            predecessor_lags: BTreeMap::new(),
             overlap: None,
             split: None,
             attributes: HashMap::new(),
@@ -231,6 +248,28 @@ impl Activity {
     pub fn with_predecessor(mut self, predecessor_id: impl Into<String>) -> Self {
         self.predecessors.push(predecessor_id.into());
         self
+    }
+
+    /// Adds a predecessor activity ID with a minimum time lag: this activity
+    /// starts at least `lag_ms` after the predecessor ends
+    /// ([`predecessor_lags`](Self::predecessor_lags)).
+    pub fn with_predecessor_lag(mut self, predecessor_id: impl Into<String>, lag_ms: i64) -> Self {
+        let id = predecessor_id.into();
+        if !self.predecessors.contains(&id) {
+            self.predecessors.push(id.clone());
+        }
+        self.predecessor_lags.insert(id, lag_ms);
+        self
+    }
+
+    /// The least time between the end of `predecessor_id` and this
+    /// activity's start (0 without an entry in
+    /// [`predecessor_lags`](Self::predecessor_lags)).
+    pub fn lag_after(&self, predecessor_id: &str) -> i64 {
+        self.predecessor_lags
+            .get(predecessor_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// How much of `resource`'s capacity this activity takes when it runs

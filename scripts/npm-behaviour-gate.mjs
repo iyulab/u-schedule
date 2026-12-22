@@ -124,6 +124,19 @@ e = refusal(() => m.check_jobshop({ problem, solution: answer }))
 ok(isRefusal(e, 'malformed_input') && e.parameter === 'solution.fitness',
   `check_jobshop takes { schedule, makespan }, not the whole answer: ${show(e)}`)
 
+// A minimum time lag between two operations of a job, in the plan and in the check.
+const dried = { jobs: [{ id: 'J1', operations: [
+  { machine: 'M1', processing_time: 10 }, { machine: 'M2', processing_time: 2, min_lag: 4 }] }],
+  ga_config: { population_size: 10, max_generations: 5, seed: 3 } }
+const packed = m.solve_jobshop(dried)
+ok(plain(packed) && packed.makespan === 16, `solve_jobshop: min_lag holds the next operation back: ${JSON.stringify(packed)}`)
+const step = (operation, machine, start, end) => ({ job_id: 'J1', operation, machine, start, end })
+check = m.check_jobshop({ problem: dried, solution: { schedule: [step(1, 'M1', 0, 10), step(2, 'M2', 13, 15)] } })
+ok(check.feasible === false && check.violations[0].code === 'precedence_violation',
+  `check_jobshop: a start before the lag has passed: ${JSON.stringify(check)}`)
+e = refusal(() => m.solve_jobshop({ jobs: [{ id: 'J1', operations: [{ machine: 'M1', processing_time: 1, min_lag: 1 }] }] }))
+ok(isRefusal(e, 'invalid_option') && e.parameter === 'min_lag' && e.activity === 'J1_1', `min_lag on a first operation: ${show(e)}`)
+
 // The catalogue lists every code seen above.
 const catalogue = m.codes()
 ok(plain(catalogue), 'codes(): plain objects')

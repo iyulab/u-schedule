@@ -304,6 +304,15 @@
           },
           "type": "array"
         },
+        "min_lag": {
+          "default": null,
+          "description": "The least time (seconds, `>= 0`) between the end of the job's previous\noperation and the start of this one -- drying, cooling, a transfer that\ntakes no machine. Not on a job's first operation, nor with `overlap`.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "overlap": {
           "anyOf": [
             {

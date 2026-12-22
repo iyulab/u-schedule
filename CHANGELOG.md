@@ -8,6 +8,20 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Added
+
+- **Breaking:** `Activity::predecessor_lags` (`with_predecessor_lag(id, lag_ms)`): the least time between a
+  predecessor's end and the activity's start -- drying, cooling, a transfer that takes no resource. The predecessor may
+  be in any task, or the previous step of its own. `SimpleScheduler` (and `DispatchSearch`), the genetic algorithm's
+  two decoders and local search, and the CP model keep it, and the feasibility check reports an earlier start as a
+  `PrecedenceViolation`. It is elapsed time: breaks do not stop it, and a transport time passes during it. Without lags
+  every schedule is as before. `Problem::new` refuses a lag below 0 (`parameter_out_of_range`) and one after an
+  activity that is not a predecessor (`invalid_option`). A new public field: a struct literal of `Activity` needs it;
+  `ValidationErrorKind` gains `LagWithoutPredecessor` and `NegativePredecessorLag`.
+- `solve_jobshop` and `check_jobshop` (WebAssembly) take an operation's `min_lag` (seconds): it starts at least that long
+  after the job's previous operation ends. Refused on a job's first operation and beside an `overlap`
+  (`invalid_option`, `parameter: "min_lag"`).
+
 ## [0.37.1] - 2026-12-19
 
 ### Fixed

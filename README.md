@@ -482,6 +482,38 @@ assert_eq!((bend.start_ms, bend.end_ms), (250, 1_250));
 assert!(schedule.violations.is_empty());
 ```
 
+### Minimum time lags
+
+`with_predecessor_lag("paint", ms)` makes an activity wait at least `ms` after
+that predecessor ends — drying, cooling, a transfer that takes no resource.
+The predecessor may be in any task, or the previous step of its own. It is
+elapsed time: it passes through breaks and closed hours, and a transport time
+passes during it. Every scheduler keeps it (the CP builder as the precedence's
+delay), and the feasibility check reports a start before the lag has passed as
+a precedence violation.
+
+```rust
+use u_schedule::models::{Activity, Resource, ResourceRequirement, Task};
+use u_schedule::scheduler::SimpleScheduler;
+use u_schedule::Problem;
+
+let on = |id: &str, step: i32, ms: i64, machine: &str| {
+    Activity::new(id, "J1", step)
+        .with_process_time(ms)
+        .with_requirement(ResourceRequirement::new("Machine").with_candidates(vec![machine.into()]))
+};
+let problem = Problem::new(
+    vec![Task::new("J1")
+        .with_activity(on("paint", 0, 1_000, "M1"))
+        .with_activity(on("pack", 1, 500, "M2").with_predecessor_lag("paint", 3_000))],
+    vec![Resource::new("M1", "Machine"), Resource::new("M2", "Machine")],
+)
+.expect("valid input");
+let schedule = SimpleScheduler::new().schedule(&problem, 0);
+assert_eq!(schedule.assignment_for_activity("pack").unwrap().start_ms, 4_000);
+assert!(schedule.violations.is_empty());
+```
+
 ### Splitting an activity into parts
 
 `with_split(Split::new(3))` lets an activity's processing be split into up to
@@ -733,6 +765,12 @@ operation is held back until the last batch reaches it. A transport time
 between their machines adds to both bounds. `check_jobshop` reports either bound
 broken as `precedence_violation`.
 
+An operation's `min_lag` (optional, seconds ≥ 0, not on a job's first
+operation, nor together with `overlap`) is the least time between the end of
+the job's previous operation and its start — drying, cooling, a transfer that
+takes no machine. A transport time between their machines passes during it.
+`check_jobshop` reports an earlier start as `precedence_violation`.
+
 `transport_times` (optional) is the time a job's work takes to move between
 machines: when a job's next operation runs on `to`, it starts no earlier than
 the previous one's end on `from` plus `time` seconds. A pair not listed takes
@@ -867,7 +905,7 @@ try {
 | `missing_machine` | `job`, `operation` | A job-shop operation with neither `machine` nor `machines` |
 | `no_machines` | — | A job-shop request whose operations name no machine at all |
 | `empty_input` | `parameter` (`"operations"`), `task` | A job with no operations |
-| `invalid_option` | `parameter` (and `rule` for `config.atc_k`, `activity` for `overlap`) | GA or search settings the runner refuses only in combination (`ga_config.elite_ratio` leaving no elite in the population), `config.atc_k` given with a `rule` other than `ATC` — `rule` names the chosen one — or an `overlap` on a job's first operation, which has no previous one (`parameter` `overlap`, `activity` the step); a single setting outside its range is `parameter_out_of_range` |
+| `invalid_option` | `parameter` (and `rule` for `config.atc_k`, `activity` for `overlap` and `min_lag`) | GA or search settings the runner refuses only in combination (`ga_config.elite_ratio` leaving no elite in the population), `config.atc_k` given with a `rule` other than `ATC` — `rule` names the chosen one — or an `overlap` on a job's first operation, which has no previous one (`parameter` `overlap`, `activity` the step), or a `min_lag` on a job's first operation or beside an `overlap` (`parameter` `min_lag`); a single setting outside its range is `parameter_out_of_range` |
 | `value_not_finite` | `parameter`, `index` | A NaN or ±Infinity anywhere in an argument — `parameter` is the path to it (`config.nodes[1]`), `index` its position in that array, or `null` |
 | `malformed_input` | `parameter` | An argument of the wrong shape or type (a missing or unknown key), a count or seed that is not a whole number (`config.num_machines: 2.5` — `parameter` is the field), or a JSON string |
 | `invalid_resource_reference` | `activity`, `resource`, `companion`, `to` | A job-shop operation's `machine_times` naming a machine that is not one of its `machines` (`activity` is the step, `J1_2`; `resource` the machine), or a `transport_times` pair whose `from` or `to` no operation runs on, or that moves a machine to itself (`resource` is `from`). Also a step naming a machine the problem does not have, or a machine whose companion is unknown or itself — not produced by today's inputs (the machines are the ones the operations name, with no companions) |

@@ -132,6 +132,24 @@ pub enum ValidationErrorKind {
         /// The predecessor id that matches no activity.
         predecessor: String,
     },
+    /// A [time lag](crate::models::Activity::predecessor_lags) after an
+    /// activity that is not one of the predecessors: nothing would wait for it.
+    LagWithoutPredecessor {
+        /// The activity giving the lag.
+        activity: String,
+        /// The id the lag is given for.
+        predecessor: String,
+    },
+    /// A [time lag](crate::models::Activity::predecessor_lags) below 0: the
+    /// activity could start before its predecessor ends.
+    NegativePredecessorLag {
+        /// The activity.
+        activity: String,
+        /// The predecessor the lag follows.
+        predecessor: String,
+        /// The lag given (ms).
+        lag_ms: i64,
+    },
     /// A task's [`weight`](crate::models::Task::weight) is not finite and
     /// `> 0`. WSPT and ATC divide by processing time and multiply by the
     /// weight, so zero, negative, or non-finite weights would rank the task
@@ -264,7 +282,8 @@ impl ValidationErrorKind {
         match self {
             ValidationErrorKind::DuplicateId { .. }
             | ValidationErrorKind::DuplicateSequence { .. } => "duplicate_id",
-            ValidationErrorKind::OverlapWithoutPreviousStep { .. } => "invalid_option",
+            ValidationErrorKind::OverlapWithoutPreviousStep { .. }
+            | ValidationErrorKind::LagWithoutPredecessor { .. } => "invalid_option",
             ValidationErrorKind::InvalidResourceReference { .. }
             | ValidationErrorKind::InvalidCompanion { .. }
             | ValidationErrorKind::InvalidTransportTarget { .. } => "invalid_resource_reference",
@@ -284,6 +303,7 @@ impl ValidationErrorKind {
             | ValidationErrorKind::NegativeTransport { .. }
             | ValidationErrorKind::OverlapShareOutOfRange { .. }
             | ValidationErrorKind::NegativeOverlapLag { .. }
+            | ValidationErrorKind::NegativePredecessorLag { .. }
             | ValidationErrorKind::SplitOutOfRange { .. }
             | ValidationErrorKind::TardinessWeightOutOfRange { .. } => "parameter_out_of_range",
         }
@@ -358,6 +378,19 @@ impl ValidationError {
                 activity,
                 predecessor,
             } => format!("Activity '{activity}' references unknown predecessor '{predecessor}'"),
+            ValidationErrorKind::LagWithoutPredecessor {
+                activity,
+                predecessor,
+            } => format!(
+                "Activity '{activity}' has a time lag after '{predecessor}', which is not one of its predecessors"
+            ),
+            ValidationErrorKind::NegativePredecessorLag {
+                activity,
+                predecessor,
+                lag_ms,
+            } => format!(
+                "Activity '{activity}' starts {lag_ms} ms after '{predecessor}' ends; the lag must be >= 0"
+            ),
             ValidationErrorKind::WeightOutOfRange { task, weight } => format!(
                 "Task '{task}' has weight {weight}; a weight must be finite and greater than 0"
             ),
@@ -454,6 +487,8 @@ fn reversed_periods(
 ///     `[0, 1]` and `finish_after_ms >= 0`
 /// 17. Every split has `max_parts >= 1`, `min_part_ms >= 0` and
 ///     `part_overhead_ms >= 0`
+/// 18. Every predecessor lag is `>= 0` and after one of the activity's
+///     predecessors
 ///
 /// # Returns
 /// `Ok(())` if all checks pass, `Err(errors)` with all detected issues.
@@ -705,6 +740,25 @@ pub fn validate_input(tasks: &[Task], resources: &[Resource]) -> ValidationResul
     // Check predecessor references
     for task in tasks {
         for act in &task.activities {
+            for (pred, &lag_ms) in &act.predecessor_lags {
+                if !act.predecessors.contains(pred) {
+                    errors.push(ValidationError::new(
+                        ValidationErrorKind::LagWithoutPredecessor {
+                            activity: act.id.clone(),
+                            predecessor: pred.clone(),
+                        },
+                    ));
+                }
+                if lag_ms < 0 {
+                    errors.push(ValidationError::new(
+                        ValidationErrorKind::NegativePredecessorLag {
+                            activity: act.id.clone(),
+                            predecessor: pred.clone(),
+                            lag_ms,
+                        },
+                    ));
+                }
+            }
             for pred in &act.predecessors {
                 if !activity_ids.contains(pred.as_str()) {
                     errors.push(ValidationError::new(

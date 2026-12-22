@@ -522,6 +522,15 @@ fn finding_fields(kind: &ValidationErrorKind) -> serde_json::Value {
             "parameter": "overlap.finish_after", "activity": activity, "min": 0.0, "max": null,
             "got": ms_to_sec(*finish_after_ms),
         }),
+        ValidationErrorKind::LagWithoutPredecessor { activity, .. } => {
+            json!({ "parameter": "min_lag", "activity": activity })
+        }
+        ValidationErrorKind::NegativePredecessorLag {
+            activity, lag_ms, ..
+        } => json!({
+            "parameter": "min_lag", "activity": activity, "min": 0.0, "max": null,
+            "got": ms_to_sec(*lag_ms),
+        }),
         ValidationErrorKind::SplitOutOfRange {
             activity,
             parameter,
@@ -1604,6 +1613,13 @@ struct JobShopOperation {
     #[serde(default)]
     #[tsify(optional)]
     overlap: Option<JobShopOverlap>,
+    /// The least time (seconds, `>= 0`) between the end of the job's previous
+    /// operation and the start of this one -- drying, cooling, a transfer that
+    /// takes no machine. Not on a job's first operation, nor with `overlap`.
+    #[serde(default)]
+    #[tsify(optional)]
+    #[tsify(type = "number | null")]
+    min_lag: Option<f64>,
 }
 
 /// [`Overlap`](crate::models::Overlap) on the wire, in seconds.
@@ -2022,6 +2038,23 @@ fn jobshop_problem(input: &JobShopInput) -> Result<Problem, WireError> {
                         .with_finish_after(sec_to_ms(overlap.finish_after)),
                 );
             }
+            if let Some(lag) = op.min_lag {
+                let refused = if i == 0 {
+                    Some("it is the job's first operation, which follows none")
+                } else if op.overlap.is_some() {
+                    Some("it also has an overlap, which starts it before the previous one ends")
+                } else {
+                    None
+                };
+                if let Some(why) = refused {
+                    return Err(WireError::new(
+                        Code::InvalidOption,
+                        format!("Job '{}' operation {i} has a min_lag, but {why}", job.id),
+                        json!({ "parameter": "min_lag", "activity": activity_id }),
+                    ));
+                }
+                activity = activity.with_predecessor_lag(format!("{}_{i}", job.id), sec_to_ms(lag));
+            }
             let activity = activity
                 .with_requirement(ResourceRequirement::new("Machine").with_candidates(candidates));
 
@@ -2079,6 +2112,7 @@ fn jobshop_problem(input: &JobShopInput) -> Result<Problem, WireError> {
             if let Some(overlap) = &op.overlap {
                 span += overlap.finish_after.max(0.0);
             }
+            span += op.min_lag.unwrap_or(0.0).max(0.0);
         }
     }
     let longest_move = input
@@ -2621,6 +2655,15 @@ mod tests {
             ValidationErrorKind::NegativeOverlapLag {
                 activity: String::new(),
                 finish_after_ms: -1,
+            },
+            ValidationErrorKind::LagWithoutPredecessor {
+                activity: String::new(),
+                predecessor: String::new(),
+            },
+            ValidationErrorKind::NegativePredecessorLag {
+                activity: String::new(),
+                predecessor: String::new(),
+                lag_ms: -1,
             },
             ValidationErrorKind::SplitOutOfRange {
                 activity: String::new(),
@@ -3254,6 +3297,7 @@ mod tests {
             machine_times: Default::default(),
             release_time: None,
             overlap: None,
+            min_lag: None,
         };
         let job = |id: &str, ops: Vec<JobShopOperation>| JobShopJob {
             id: id.to_string(),
@@ -3408,6 +3452,7 @@ mod tests {
             machine_times: Default::default(),
             release_time: None,
             overlap: None,
+            min_lag: None,
         };
         JobShopInput {
             transport_times: Vec::new(),
@@ -3633,6 +3678,7 @@ mod tests {
                             machine_times: Default::default(),
                             release_time: None,
                             overlap: None,
+                            min_lag: None,
                         },
                         JobShopOperation {
                             machine: Some("M2".to_string()),
@@ -3641,6 +3687,7 @@ mod tests {
                             machine_times: Default::default(),
                             release_time: None,
                             overlap: None,
+                            min_lag: None,
                         },
                     ],
                     due_date: None,
@@ -3682,6 +3729,7 @@ mod tests {
                             machine_times: Default::default(),
                             release_time: None,
                             overlap: None,
+                            min_lag: None,
                         },
                         JobShopOperation {
                             machine: Some("M2".to_string()),
@@ -3690,6 +3738,7 @@ mod tests {
                             machine_times: Default::default(),
                             release_time: None,
                             overlap: None,
+                            min_lag: None,
                         },
                     ],
                     due_date: None,
@@ -3705,6 +3754,7 @@ mod tests {
                             machine_times: Default::default(),
                             release_time: None,
                             overlap: None,
+                            min_lag: None,
                         },
                         JobShopOperation {
                             machine: Some("M1".to_string()),
@@ -3713,6 +3763,7 @@ mod tests {
                             machine_times: Default::default(),
                             release_time: None,
                             overlap: None,
+                            min_lag: None,
                         },
                     ],
                     due_date: None,
@@ -3763,6 +3814,7 @@ mod tests {
             machine_times: Default::default(),
             release_time: None,
             overlap: None,
+            min_lag: None,
         };
         let job = |id: &str, ops: Vec<JobShopOperation>, due: Option<f64>| JobShopJob {
             id: id.to_string(),
@@ -3827,6 +3879,7 @@ mod tests {
                     machine_times: Default::default(),
                     release_time: None,
                     overlap: None,
+                    min_lag: None,
                 }],
                 due_date: None,
                 release_time: None,
@@ -3867,6 +3920,7 @@ mod tests {
                             machine_times: Default::default(),
                             release_time: None,
                             overlap: None,
+                            min_lag: None,
                         },
                         JobShopOperation {
                             machine: Some("M2".into()),
@@ -3875,6 +3929,7 @@ mod tests {
                             machine_times: Default::default(),
                             release_time: None,
                             overlap: None,
+                            min_lag: None,
                         },
                         JobShopOperation {
                             machine: Some("M3".into()),
@@ -3883,6 +3938,7 @@ mod tests {
                             machine_times: Default::default(),
                             release_time: None,
                             overlap: None,
+                            min_lag: None,
                         },
                     ],
                     due_date: Some(20.0),
@@ -3898,6 +3954,7 @@ mod tests {
                             machine_times: Default::default(),
                             release_time: None,
                             overlap: None,
+                            min_lag: None,
                         },
                         JobShopOperation {
                             machine: Some("M3".into()),
@@ -3906,6 +3963,7 @@ mod tests {
                             machine_times: Default::default(),
                             release_time: None,
                             overlap: None,
+                            min_lag: None,
                         },
                         JobShopOperation {
                             machine: Some("M1".into()),
@@ -3914,6 +3972,7 @@ mod tests {
                             machine_times: Default::default(),
                             release_time: None,
                             overlap: None,
+                            min_lag: None,
                         },
                     ],
                     due_date: Some(18.0),
@@ -4116,6 +4175,7 @@ mod tests {
                     machine_times: Default::default(),
                     release_time: None,
                     overlap: None,
+                    min_lag: None,
                 }],
                 due_date: None,
                 release_time: None,
@@ -4358,6 +4418,76 @@ mod dto_strictness_tests {
         assert_eq!(
             (&twice["code"], &twice["entity"], &twice["second"]),
             (&json!("duplicate_id"), &json!("transport_time"), &json!(1))
+        );
+    }
+
+    #[test]
+    fn jobshop_an_operation_starts_its_min_lag_after_the_one_before() {
+        // Paint on M1 for 10 s, dry for 4 s, then pack on M2.
+        let problem = |operations: serde_json::Value| {
+            json!({
+                "jobs": [{ "id": "J1", "operations": operations }],
+                "ga_config": { "population_size": 10, "max_generations": 5, "seed": 3 }
+            })
+        };
+        let dried = json!([
+            { "machine": "M1", "processing_time": 10.0 },
+            { "machine": "M2", "processing_time": 2.0, "min_lag": 4.0 }
+        ]);
+        let input: super::JobShopInput =
+            serde_json::from_value(problem(dried.clone())).expect("valid shape");
+        let out = super::jobshop(&input).expect("solved");
+        let second = out.schedule.iter().find(|a| a.operation == 2);
+        assert_eq!(second.map(|a| (a.start, a.end)), Some((14.0, 16.0)));
+
+        // check_jobshop reads it: a start before the paint is dry is reported.
+        let report = |start: f64| {
+            let checked: super::JobShopCheckInput = serde_json::from_value(json!({
+                "problem": problem(dried.clone()),
+                "solution": { "schedule": [
+                    { "job_id": "J1", "operation": 1, "machine": "M1", "start": 0.0, "end": 10.0 },
+                    { "job_id": "J1", "operation": 2, "machine": "M2", "start": start, "end": start + 2.0 }
+                ] }
+            }))
+            .expect("valid shape");
+            serde_json::to_value(super::check_jobshop_input(&checked).expect("checked"))
+                .expect("serializes")
+        };
+        assert_eq!(report(14.0)["violations"], json!([]));
+        assert_eq!(
+            report(13.0)["violations"][0]["code"],
+            json!("precedence_violation")
+        );
+
+        let refused = |operations: serde_json::Value| {
+            let input: super::JobShopInput =
+                serde_json::from_value(problem(operations)).expect("valid shape");
+            let f = super::jobshop(&input).expect_err("refused").fields;
+            (
+                f["code"].clone(),
+                f["parameter"].clone(),
+                f["activity"].clone(),
+            )
+        };
+        let of = |code: &str, activity: &str| (json!(code), json!("min_lag"), json!(activity));
+        assert_eq!(
+            refused(json!([{ "machine": "M1", "processing_time": 1.0, "min_lag": 1.0 }])),
+            of("invalid_option", "J1_1")
+        );
+        assert_eq!(
+            refused(json!([
+                { "machine": "M1", "processing_time": 1.0 },
+                { "machine": "M2", "processing_time": 1.0, "min_lag": -1.0 }
+            ])),
+            of("parameter_out_of_range", "J1_2")
+        );
+        assert_eq!(
+            refused(json!([
+                { "machine": "M1", "processing_time": 1.0 },
+                { "machine": "M2", "processing_time": 1.0, "min_lag": 1.0,
+                  "overlap": { "start_after": 0.5 } }
+            ])),
+            of("invalid_option", "J1_2")
         );
     }
 
