@@ -8,6 +8,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-25
+
 ### Added
 
 - `solve_jobshop` reads `ga_config.stagnation_limit`: how many generations may pass without a better schedule before
