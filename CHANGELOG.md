@@ -23,6 +23,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
   a word, and the schedule that ignored them came back as proven optimal; now `solve` returns no schedule and the status
   `Unknown` for them. A resource that could carry two activities at once, an activity held to one of its resources and
   a splittable activity still give a schedule, as `Feasible`.
+- The dispatching rules WSPT and ATC put an operation that takes no time last; it goes first now, several by weight. CR
+  put a task with no work left last even when it was past its deadline; it goes first then.
 - An activity without resources in a CP schedule is in `Schedule::time_only`, as `SimpleScheduler` gives it, instead of
   an assignment to a resource with an empty id; `incumbent` reads it back.
 - The README said that a GA or CP schedule reports its breaches in `Schedule::violations`; only `SimpleScheduler` does.

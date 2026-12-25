@@ -125,11 +125,17 @@ impl DispatchingRule for Mwkr {
     }
 }
 
+/// The processing time a ratio `w / p` is taken with when `p` is 0: short
+/// enough that such a job comes before every job that takes time, and those
+/// among themselves by weight, with the score still finite.
+const NO_TIME: f64 = 1e-300;
+
 /// Weighted Shortest Processing Time.
 ///
 /// Prioritizes by the ratio of weight to processing time, `w_j / p_j`,
 /// reading `w_j` from [`Task::weight`] and `p_j` from the imminent operation. Doubling a task's weight never moves
-/// it later.
+/// it later, and neither does shortening its operation: one that takes no time
+/// goes first.
 ///
 /// # Reference
 /// Smith (1956), optimal for minimizing weighted mean flow time.
@@ -146,10 +152,7 @@ impl DispatchingRule for Wspt {
     }
 
     fn evaluate(&self, task: &Task, context: &SchedulingContext) -> RuleScore {
-        let processing_time = context.processing_time_ms(task) as f64;
-        if processing_time <= 0.0 {
-            return f64::MAX;
-        }
+        let processing_time = (context.processing_time_ms(task) as f64).max(NO_TIME);
         -(task.weight / processing_time) // Higher ratio = higher priority → negate
     }
 
@@ -230,7 +233,9 @@ impl DispatchingRule for Mst {
 /// - CR = 1.0: on track
 /// - CR > 1.0: ahead of schedule
 ///
-/// Prioritizes tasks with lowest CR (most behind).
+/// Prioritizes tasks with lowest CR (most behind). A task with no work left to
+/// time takes the ratio's limit: first once its deadline has passed, 0 at the
+/// deadline, last before it.
 #[derive(Debug, Clone, Copy)]
 pub struct Cr;
 
@@ -251,11 +256,14 @@ impl DispatchingRule for Cr {
 
         let remaining = context.remaining_work_ms(task);
 
-        if remaining <= 0 {
-            return f64::MAX; // Already done
-        }
-
         let time_until_deadline = (deadline - context.current_time_ms) as f64;
+        if remaining <= 0 {
+            return match time_until_deadline {
+                t if t > 0.0 => f64::MAX,
+                t if t < 0.0 => f64::MIN,
+                _ => 0.0,
+            };
+        }
         time_until_deadline / remaining as f64
     }
 
@@ -305,7 +313,7 @@ impl DispatchingRule for Sro {
 /// operation, `W` the work left on the task (the imminent operation
 /// included) and `p̄` the average imminent operation of the tasks competing
 /// at this decision. Without those in the context, `p` = `W` = the whole
-/// task and `p̄` = `p`.
+/// task and `p̄` = `p`. An operation that takes no time goes first, as in WSPT.
 /// The parameter `k` controls the balance:
 /// - k > 2: more SPT-like (processing time dominates)
 /// - k < 2: more EDD-like (deadline dominates)
@@ -344,10 +352,7 @@ impl DispatchingRule for Atc {
     }
 
     fn evaluate(&self, task: &Task, context: &SchedulingContext) -> RuleScore {
-        let processing_time = context.processing_time_ms(task) as f64;
-        if processing_time <= 0.0 {
-            return f64::MAX;
-        }
+        let processing_time = (context.processing_time_ms(task) as f64).max(NO_TIME);
 
         let weight = task.weight;
 
@@ -820,5 +825,52 @@ mod tests {
         let high = make_task("high", 1000, None, 100);
         let low = make_task("low", 1000, None, 1);
         assert!(Priority.evaluate(&high, &ctx) < Priority.evaluate(&low, &ctx));
+    }
+
+    /// Weighted by `w / p`, a job never moves back when its time shrinks, down
+    /// to none; among jobs that take no time the heavier goes first.
+    #[test]
+    fn taking_less_time_never_moves_a_job_back() {
+        let job = |ms: i64, weight: f64, deadline: Option<i64>| {
+            let mut task = Task::new("T").with_weight(weight).with_activity(
+                Activity::new("O", "T", 0).with_duration(ActivityDuration::fixed(ms)),
+            );
+            task.deadline = deadline;
+            task
+        };
+        let rules: [Box<dyn DispatchingRule>; 3] =
+            [Box::new(Spt), Box::new(Wspt), Box::new(Atc::default())];
+        let context = SchedulingContext::at_time(1_000);
+        for rule in &rules {
+            for weight in [0.0, 0.5, 1.0, 1e6] {
+                for deadline in [None, Some(500), Some(1_000)] {
+                    let scores: Vec<f64> = [0, 1, 10, 1_000]
+                        .map(|ms| rule.evaluate(&job(ms, weight, deadline), &context))
+                        .to_vec();
+                    assert!(
+                        scores.windows(2).all(|s| s[0] <= s[1]) && scores[0].is_finite(),
+                        "{} {weight} {deadline:?}: {scores:?}",
+                        rule.name()
+                    );
+                }
+            }
+        }
+        for rule in &rules[1..] {
+            assert!(
+                rule.evaluate(&job(0, 2.0, None), &context)
+                    < rule.evaluate(&job(0, 1.0, None), &context)
+            );
+        }
+    }
+
+    #[test]
+    fn a_task_with_no_work_left_takes_the_critical_ratios_limit() {
+        let ratio = |deadline: i64, left: i64| {
+            let context = SchedulingContext::at_time(1_000).with_remaining_work("T", left);
+            Cr.evaluate(&Task::new("T").with_deadline(deadline), &context)
+        };
+        assert!(ratio(900, 0) < ratio(900, 1));
+        assert_eq!(ratio(1_000, 0), ratio(1_000, 1));
+        assert!(ratio(1_100, 0) > ratio(1_100, 1));
     }
 }
