@@ -58,7 +58,11 @@ impl ResourceTimeline {
     /// Whether `units` more fit over [start, start+duration): inside working
     /// time, with the units booked at once staying within capacity.
     pub fn fits(&self, start_ms: i64, duration_ms: i64, units: i32) -> bool {
-        let end_ms = start_ms + duration_ms;
+        // A span past the end of time fits nowhere: a period blocked for good
+        // ends there, and its end is a candidate to start from.
+        let Some(end_ms) = start_ms.checked_add(duration_ms) else {
+            return false;
+        };
         let cal_ok = self
             .calendar
             .as_ref()
@@ -286,6 +290,15 @@ mod tests {
                 })
             })
             .expect("the end of the last booking is free")
+    }
+
+    #[test]
+    fn a_resource_blocked_for_good_never_fits() {
+        let blocked = Calendar::new("C").with_blocked(100, i64::MAX);
+        let tl = ResourceTimeline::new(&Resource::new("M1", "Machine").with_calendar(blocked));
+        assert_eq!(tl.earliest_fit(0, 100, 1), Some(0));
+        assert_eq!(tl.earliest_fit(0, 101, 1), None);
+        assert_eq!(tl.earliest_resumable(0, 101, 1), None);
     }
 
     #[test]

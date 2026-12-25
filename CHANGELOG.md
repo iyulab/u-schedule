@@ -27,6 +27,7 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
   put a task with no work left last even when it was past its deadline; it goes first then.
 - An activity without resources in a CP schedule is in `Schedule::time_only`, as `SimpleScheduler` gives it, instead of
   an assignment to a resource with an empty id; `incumbent` reads it back.
+- `SimpleScheduler` no longer overflows on a calendar blocked up to the largest instant: the resource never works again.
 - The README said that a GA or CP schedule reports its breaches in `Schedule::violations`; only `SimpleScheduler` does.
 
 ## [0.39.0] - 2026-12-25
