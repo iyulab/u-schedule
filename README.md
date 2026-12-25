@@ -548,10 +548,20 @@ assert!(schedule.violations.is_empty());
 ```
 
 `SimpleScheduler` and the feasibility check read calendars, activity
-calendars, activities without resources and companions; the GA decoders and the CP
-builder do not, so on calendared resources their schedules are checked, not
-built, against working time, and an activity without resources has no time
-in them (breaches appear in `Schedule::violations`).
+calendars, activities without resources and companions; the GA decoders do
+not, so on calendared resources their schedules are not built against working
+time, and an activity without resources has no time in them. Only
+`SimpleScheduler` fills `Schedule::violations` itself: check a GA schedule with
+`scheduler::check_schedule` (or `annotate_schedule`) before relying on
+`Schedule::is_valid()`.
+
+The CP builder solves nothing it cannot state. `ScheduleCpBuilder::unstated()`
+lists the inputs its model has no form for -- transition matrices, calendars,
+companions, a second resource, `Synchronize` -- and with one of those `solve`
+returns no schedule and the status `Unknown`. Where the model is only stricter
+than the input (a resource that could carry two activities at once, an activity
+held to one of its resources), the schedule keeps the input but is `Feasible`,
+never `Optimal`.
 
 ## Build & Test
 
@@ -574,7 +584,7 @@ cargo run --release --example taillard -- <dir> [bks.csv] [SPT,MWKR,...,GA]
 - [u-metaheur](https://github.com/iyulab/u-metaheur) — Metaheuristic algorithms (GA, SA, ALNS, CP)
 - [u-numflow](https://github.com/iyulab/u-numflow) — Mathematical primitives (statistics, RNG)
 - `serde` 1.0 — Serialization
-- `rand` 0.9 — Random number generation
+- `rand` 0.10 — Random number generation
 
 ## License
 

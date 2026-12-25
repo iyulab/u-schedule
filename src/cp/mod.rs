@@ -11,13 +11,89 @@
 use std::collections::HashMap;
 
 use u_metaheur::cp::{
-    Constraint as CpConstraint, CpModel, CpSolution, CpSolver, IntervalVar, Objective, SolverConfig,
+    Constraint as CpConstraint, CpModel, CpSolution, CpSolver, IntervalVar, Objective,
+    SolverConfig, SolverStatus,
 };
 
 use crate::models::{
-    transport_between, Assignment, Constraint, Schedule, TransitionMatrixCollection,
+    transport_between, Assignment, Constraint, Schedule, TimeOnlySpan, TransitionMatrixCollection,
 };
 use crate::Problem;
+
+/// A part of the input the CP model does not state as given -- what
+/// [`ScheduleCpBuilder::unstated`] lists.
+///
+/// Most kinds are left out of the model, so its solution may break them;
+/// the kinds that [narrow](Self::narrows) are stated more strictly than given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unstated {
+    /// The set-up times between activities on a resource
+    /// ([`ScheduleCpBuilder::with_transition_matrices`]).
+    TransitionMatrix {
+        /// The resource the matrix is for.
+        resource_id: String,
+    },
+    /// A user constraint the model has no form for.
+    Constraint {
+        /// Its place in the list given to
+        /// [`ScheduleCpBuilder::with_constraints`].
+        index: usize,
+    },
+    /// The working time of a resource an activity is performed on.
+    ResourceCalendar {
+        /// The resource.
+        resource_id: String,
+    },
+    /// The resources held together with one an activity is performed on.
+    Companions {
+        /// The resource that brings them.
+        resource_id: String,
+    },
+    /// An activity's own working time.
+    ActivityCalendar {
+        /// The activity.
+        activity_id: String,
+    },
+    /// An activity that holds several resources at once: the model holds one.
+    SeveralResources {
+        /// The activity.
+        activity_id: String,
+    },
+    /// An activity with a requirement no resource fills.
+    NoEligibleResource {
+        /// The activity.
+        activity_id: String,
+    },
+    /// A resource that could carry two of its activities at once: the model
+    /// runs them one after another.
+    Capacity {
+        /// The resource.
+        resource_id: String,
+    },
+    /// An activity several resources could perform, held to the first of them
+    /// (see [`ScheduleCpBuilder::choices`]).
+    ResourceChoice {
+        /// The activity.
+        activity_id: String,
+    },
+    /// An activity that may be split over resources: the model runs it whole.
+    Split {
+        /// The activity.
+        activity_id: String,
+    },
+}
+
+impl Unstated {
+    /// Whether the model is only stricter than the input here: its solutions
+    /// keep the input, but its optimum need not be the input's.
+    pub fn narrows(&self) -> bool {
+        matches!(
+            self,
+            Self::Capacity { .. } | Self::ResourceChoice { .. } | Self::Split { .. }
+        )
+    }
+}
 
 /// Builds a CP model from scheduling domain objects.
 ///
@@ -26,9 +102,13 @@ use crate::Problem;
 ///
 /// `u_metaheur::cp::BranchAndBoundSolver` solves the model exactly when it is
 /// a disjunctive one: no step [overlaps](crate::models::Overlap) the one
-/// before (a negative delay), and no user constraint adds a second
-/// `NoOverlap` over an activity or a constraint of another kind. Otherwise
-/// that solver reports the model not searched (`SolverStatus::Unknown`).
+/// before (a negative delay). Otherwise that solver reports the model not
+/// searched (`SolverStatus::Unknown`).
+///
+/// Not every input has a form in the model. [`unstated`](Self::unstated)
+/// lists what has none, and [`solve`](Self::solve) does not report a
+/// solution as more than it is: no schedule when the model leaves an input
+/// out, `Feasible` at most when it is stricter than the input.
 ///
 /// Time starts at 0 here. To plan from a later moment, release the tasks then
 /// ([`Task::with_release_time`](crate::models::Task::with_release_time)).
@@ -88,7 +168,9 @@ impl<'a> ScheduleCpBuilder<'a> {
         self
     }
 
-    /// Sets transition matrices.
+    /// Sets transition matrices. The model does not state them: with one for a
+    /// resource that performs two activities or more, [`solve`](Self::solve)
+    /// returns no schedule ([`Unstated::TransitionMatrix`]).
     pub fn with_transition_matrices(mut self, matrices: TransitionMatrixCollection) -> Self {
         self.transition_matrices = matrices;
         self
@@ -108,11 +190,16 @@ impl<'a> ScheduleCpBuilder<'a> {
     ///   each activity's `predecessors` in other tasks — a step that
     ///   [overlaps](crate::models::Overlap) the one before by a delay that may
     ///   be negative (both bounds, exact since every span here is fixed)
-    /// - User-defined constraints
+    /// - User-defined `Precedence` constraints, and each `TimeWindow` as the
+    ///   bounds of its activity's intervals. A user `NoOverlap` adds nothing:
+    ///   every resource runs one activity at a time
     /// - `MinimizeMaxEnd` objective (makespan minimization)
+    ///
+    /// What it does not state, [`unstated`](Self::unstated) lists.
     pub fn build(&self, horizon_ms: i64) -> CpModel {
         let mut model = CpModel::new("scheduling", horizon_ms);
         let choices = self.choices();
+        let windows = self.windows();
 
         // Create interval variables for each activity
         for task in self.problem.tasks() {
@@ -122,8 +209,17 @@ impl<'a> ScheduleCpBuilder<'a> {
                 let release = activity.release_time.map_or(release, |r| release.max(r));
                 // Setup, processing and teardown: the activity's whole span,
                 // on each resource it may be performed on.
+                // Its time window bounds both ends; one outside the horizon
+                // leaves no time to start.
+                let (opens, closes) = windows
+                    .get(activity.id.as_str())
+                    .copied()
+                    .unwrap_or((i64::MIN, i64::MAX));
+                let from = release.max(opens.min(horizon_ms.saturating_add(1)));
+                let until = horizon_ms.min(closes).max(from.saturating_sub(1));
                 let interval = |name: &str, duration: i64| {
-                    IntervalVar::new(name, release, horizon_ms - duration, duration, horizon_ms)
+                    let latest = until.saturating_sub(duration);
+                    IntervalVar::new(name, from, latest, duration, until)
                 };
                 match choices.get(activity.id.as_str()) {
                     None => model.add_interval(interval(
@@ -219,24 +315,14 @@ impl<'a> ScheduleCpBuilder<'a> {
                 } => {
                     model.add_precedence(before.clone(), after.clone(), *min_delay_ms);
                 }
-                Constraint::NoOverlap {
-                    resource_id: _,
-                    activity_ids,
-                } => {
-                    model.add_no_overlap(activity_ids.clone());
-                }
-                Constraint::Capacity {
-                    resource_id: _,
-                    max_capacity,
-                } => {
-                    // Cumulative constraint — would need interval→demand mapping
-                    // Simplified: skip (handled by no-overlap for capacity=1)
-                    let _ = max_capacity;
-                }
-                _ => {
-                    // TimeWindow, TransitionCost, Synchronize — advanced constraints
-                    // Not yet supported by the simple CP formulation
-                }
+                // In the intervals' bounds already.
+                Constraint::TimeWindow { .. } => {}
+                // Kept by one activity at a time on every resource, or listed
+                // by `unstated`.
+                Constraint::NoOverlap { .. }
+                | Constraint::Capacity { .. }
+                | Constraint::TransitionCost { .. }
+                | Constraint::Synchronize { .. } => {}
             }
         }
 
@@ -246,15 +332,152 @@ impl<'a> ScheduleCpBuilder<'a> {
         model
     }
 
+    /// The time window of each activity a `TimeWindow` names -- where several
+    /// do, what they share.
+    fn windows(&self) -> HashMap<&str, (i64, i64)> {
+        let mut windows: HashMap<&str, (i64, i64)> = HashMap::new();
+        for constraint in &self.constraints {
+            if let Constraint::TimeWindow {
+                activity_id,
+                start_ms,
+                end_ms,
+            } = constraint
+            {
+                let window = windows
+                    .entry(activity_id.as_str())
+                    .or_insert((i64::MIN, i64::MAX));
+                *window = (window.0.max(*start_ms), window.1.min(*end_ms));
+            }
+        }
+        windows
+    }
+
+    /// What the model does not state as given, in the order of the input:
+    /// activities, resources, then constraints. Empty when a solution of the
+    /// model is a solution of the input and its optimum the input's.
+    pub fn unstated(&self) -> Vec<Unstated> {
+        let choices = self.choices();
+        let mut unstated = Vec::new();
+        for activity in self.problem.tasks().iter().flat_map(|t| &t.activities) {
+            let activity_id = activity.id.clone();
+            if activity.calendar.is_some() {
+                unstated.push(Unstated::ActivityCalendar {
+                    activity_id: activity_id.clone(),
+                });
+            }
+            if activity.split.is_some() {
+                unstated.push(Unstated::Split {
+                    activity_id: activity_id.clone(),
+                });
+            }
+            let requirements = &activity.resource_requirements;
+            if requirements.is_empty() {
+                continue;
+            }
+            if requirements.len() > 1 || requirements[0].quantity > 1 {
+                unstated.push(Unstated::SeveralResources { activity_id });
+                continue;
+            }
+            match activity.eligible_resources(self.problem.resources()).len() {
+                0 => unstated.push(Unstated::NoEligibleResource { activity_id }),
+                1 => {}
+                _ if choices.contains_key(activity.id.as_str()) => {}
+                _ => unstated.push(Unstated::ResourceChoice { activity_id }),
+            }
+        }
+
+        // The usages each resource is asked for, by the activities the model
+        // may perform on it.
+        let mut usages: HashMap<&str, Vec<i32>> = HashMap::new();
+        for activity in self.problem.tasks().iter().flat_map(|t| &t.activities) {
+            for id in self.performed_on(activity, &choices) {
+                if let Some(resource) = self.problem.resources().iter().find(|r| r.id == id) {
+                    usages
+                        .entry(id)
+                        .or_default()
+                        .push(activity.usage_on(resource));
+                }
+            }
+        }
+        for resource in self.problem.resources() {
+            let Some(asked) = usages.get_mut(resource.id.as_str()) else {
+                continue;
+            };
+            let resource_id = resource.id.clone();
+            if resource.calendar.is_some() {
+                unstated.push(Unstated::ResourceCalendar {
+                    resource_id: resource_id.clone(),
+                });
+            }
+            if !resource.companions.is_empty() {
+                unstated.push(Unstated::Companions {
+                    resource_id: resource_id.clone(),
+                });
+            }
+            if asked.len() < 2 {
+                continue;
+            }
+            if self.transition_matrices.has_matrix(&resource_id) {
+                unstated.push(Unstated::TransitionMatrix {
+                    resource_id: resource_id.clone(),
+                });
+            }
+            asked.sort_unstable();
+            if i64::from(asked[0]) + i64::from(asked[1]) <= i64::from(resource.capacity) {
+                unstated.push(Unstated::Capacity { resource_id });
+            }
+        }
+
+        for (index, constraint) in self.constraints.iter().enumerate() {
+            let stated = match constraint {
+                Constraint::Precedence { .. }
+                | Constraint::NoOverlap { .. }
+                | Constraint::TimeWindow { .. } => true,
+                // The model runs one activity at a time on every resource:
+                // any limit that admits each of them is kept.
+                Constraint::Capacity {
+                    resource_id,
+                    max_capacity,
+                } => usages
+                    .get(resource_id.as_str())
+                    .is_none_or(|asked| asked.iter().all(|usage| usage <= max_capacity)),
+                Constraint::Synchronize { activity_ids } => activity_ids.len() < 2,
+                Constraint::TransitionCost { .. } => false,
+            };
+            if !stated {
+                unstated.push(Unstated::Constraint { index });
+            }
+        }
+        unstated
+    }
+
     /// Solves the scheduling problem and returns a Schedule.
+    ///
+    /// The status speaks of the input, not of the model. With an input the
+    /// model leaves out ([`unstated`](Self::unstated)) the solver is not run:
+    /// the schedule is empty and the status `Unknown`. Where the model is only
+    /// [stricter](Unstated::narrows) than the input, the schedule is returned,
+    /// but a proven optimum is `Feasible` (its bound is not the input's) and a
+    /// proof that there is no solution is `Unknown`.
     pub fn solve<S: CpSolver>(
         &self,
         solver: &S,
         config: &SolverConfig,
         horizon_ms: i64,
     ) -> (Schedule, CpSolution) {
+        let unstated = self.unstated();
+        if unstated.iter().any(|u| !u.narrows()) {
+            return (Schedule::new(), CpSolution::empty(SolverStatus::Unknown));
+        }
         let model = self.build(horizon_ms);
-        let solution = solver.solve(&model, config);
+        let mut solution = solver.solve(&model, config);
+        if !unstated.is_empty() {
+            solution.status = match solution.status {
+                SolverStatus::Optimal => SolverStatus::Feasible,
+                SolverStatus::Infeasible => SolverStatus::Unknown,
+                status => status,
+            };
+        }
 
         let schedule = self.decode_solution(&solution);
         (schedule, solution)
@@ -269,29 +492,35 @@ impl<'a> ScheduleCpBuilder<'a> {
     /// assignment is left out, and the solver does not use a solution that
     /// leaves one out or breaks the model.
     pub fn incumbent(&self, schedule: &Schedule) -> CpSolution {
-        use u_metaheur::cp::{IntervalSolution, SolverStatus};
+        use u_metaheur::cp::IntervalSolution;
         let choices = self.choices();
         let mut solution = CpSolution::empty(SolverStatus::Feasible);
         for task in self.problem.tasks() {
             for activity in &task.activities {
                 let candidates = choices.get(activity.id.as_str());
-                let Some(assignment) = schedule.assignments.iter().find(|a| {
+                let assignment = schedule.assignments.iter().find(|a| {
                     a.activity_id == activity.id
                         && candidates.is_none_or(|c| c.contains(&a.resource_id.as_str()))
-                }) else {
+                });
+                let placed = assignment.map(|a| (a.start_ms, a.end_ms)).or_else(|| {
+                    schedule
+                        .time_only_for_activity(&activity.id)
+                        .map(|s| (s.start_ms, s.end_ms))
+                });
+                let Some((start, end)) = placed else {
                     continue;
                 };
                 let interval = IntervalSolution {
-                    start: assignment.start_ms,
-                    end: assignment.end_ms,
-                    duration: assignment.end_ms - assignment.start_ms,
+                    start,
+                    end,
+                    duration: end - start,
                     is_present: true,
                 };
                 for r in candidates.into_iter().flatten() {
                     solution.intervals.insert(
                         Self::alternative(&activity.id, r),
                         IntervalSolution {
-                            is_present: *r == assignment.resource_id,
+                            is_present: assignment.is_some_and(|a| a.resource_id == *r),
                             ..interval.clone()
                         },
                     );
@@ -328,20 +557,31 @@ impl<'a> ScheduleCpBuilder<'a> {
                                 })
                                 .copied(),
                             None => self.reported_on(activity),
-                        }
-                        .unwrap_or_default()
-                        .to_string();
+                        };
+                        let Some(resource_id) = resource_id else {
+                            // Holds no resource: time of its own.
+                            schedule.time_only.push(
+                                TimeOnlySpan::new(
+                                    &activity.id,
+                                    &task.id,
+                                    interval_sol.start,
+                                    interval_sol.end,
+                                )
+                                .with_sequence(step as i32 + 1),
+                            );
+                            continue;
+                        };
 
                         schedule.add_assignment(
                             Assignment::new(
                                 &activity.id,
                                 &task.id,
-                                &resource_id,
+                                resource_id,
                                 interval_sol.start,
                                 interval_sol.end,
                             )
                             .with_sequence(step as i32 + 1)
-                            .with_setup(activity.duration_on([resource_id.as_str()]).setup_ms),
+                            .with_setup(activity.duration_on([resource_id]).setup_ms),
                         );
                     }
                 }
@@ -356,27 +596,15 @@ impl<'a> ScheduleCpBuilder<'a> {
     /// what lies between it and its neighbours would depend on the choice --
     /// an [overlap](crate::models::Overlap) with the step before or after
     /// (its delay follows the spans) or a transport time that differs between
-    /// candidates -- or a user `NoOverlap` names it. Every other activity is
-    /// performed on its first eligible resource.
+    /// candidates. Every other activity is performed on its first eligible
+    /// resource.
     pub fn choices(&self) -> HashMap<&'a str, Vec<&'a str>> {
         let resources = self.problem.resources();
-        let named: std::collections::HashSet<&str> = self
-            .constraints
-            .iter()
-            .flat_map(|c| match c {
-                Constraint::NoOverlap { activity_ids, .. } => activity_ids.as_slice(),
-                _ => &[],
-            })
-            .map(String::as_str)
-            .collect();
         let mut choices: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
         for task in self.problem.tasks() {
             for activity in &task.activities {
                 let eligible = activity.eligible_resources(resources);
-                if activity.resource_requirements.len() == 1
-                    && eligible.len() > 1
-                    && !named.contains(activity.id.as_str())
-                {
+                if activity.resource_requirements.len() == 1 && eligible.len() > 1 {
                     choices.insert(activity.id.as_str(), eligible);
                 }
             }
@@ -891,16 +1119,13 @@ mod tests {
         // Neither: both steps choose.
         let problem = Problem::new(vec![two_steps("C", false)], resources).expect("valid");
         assert_eq!(ScheduleCpBuilder::new(&problem).choices().len(), 2);
-        // A user no-overlap names the first step: it keeps its resource.
+        // A user no-overlap on a resource holds for whoever chooses it.
         let builder =
             ScheduleCpBuilder::new(&problem).with_constraints(vec![Constraint::NoOverlap {
                 resource_id: "M1".into(),
                 activity_ids: vec!["C1".into()],
             }]);
-        assert_eq!(
-            builder.choices().keys().copied().collect::<Vec<_>>(),
-            vec!["C2"]
-        );
+        assert_eq!(builder.choices().len(), 2);
     }
 
     #[test]
@@ -951,5 +1176,323 @@ mod tests {
         };
         let violations = crate::scheduler::check_schedule(&schedule, &input);
         assert!(violations.is_empty(), "{violations:?}");
+    }
+
+    /// An activity of 10 on one of `machines`.
+    fn on(id: &str, task: &str, machines: &[&str]) -> Activity {
+        Activity::new(id, task, 0)
+            .with_process_time(10)
+            .with_requirement(
+                ResourceRequirement::new("Machine")
+                    .with_candidates(machines.iter().map(|m| m.to_string()).collect()),
+            )
+    }
+
+    fn exact(builder: &ScheduleCpBuilder) -> (Schedule, SolverStatus) {
+        let (schedule, solution) = builder.solve(
+            &u_metaheur::cp::BranchAndBoundSolver::new(),
+            &SolverConfig::default(),
+            1_000,
+        );
+        (schedule, solution.status)
+    }
+
+    /// One small problem per input the model has no form for: `unstated` names
+    /// it, and it alone, and `solve` does not call the smaller problem's
+    /// optimum the input's.
+    #[test]
+    fn an_input_the_model_does_not_state_is_named_and_never_optimal() {
+        use crate::models::{Calendar, Split, TransitionMatrix};
+        let machine = || Resource::new("M1", "Machine");
+        let two = |edit: &dyn Fn(Activity) -> Activity| {
+            vec![
+                Task::new("A").with_activity(edit(on("A1", "A", &["M1"]))),
+                Task::new("B").with_activity(on("B1", "B", &["M1"])),
+            ]
+        };
+        let plain = || two(&|a| a);
+        let shift = || Calendar::new("shift").with_window(100, 200);
+        let resource_id = || "M1".to_string();
+        let activity_id = || "A1".to_string();
+        let mut matrix = TransitionMatrix::new("change", "M1");
+        matrix.set_transition("x", "y", 5);
+        let none = TransitionMatrixCollection::new;
+        type Case = (
+            Vec<Task>,
+            Vec<Resource>,
+            Vec<Constraint>,
+            TransitionMatrixCollection,
+            Unstated,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                plain(),
+                vec![machine()],
+                vec![],
+                none().with_matrix(matrix),
+                Unstated::TransitionMatrix {
+                    resource_id: resource_id(),
+                },
+            ),
+            (
+                plain(),
+                vec![machine()],
+                vec![
+                    Constraint::precedence("A1", "B1"),
+                    Constraint::Synchronize {
+                        activity_ids: vec!["A1".into(), "B1".into()],
+                    },
+                ],
+                none(),
+                Unstated::Constraint { index: 1 },
+            ),
+            (
+                plain(),
+                vec![machine()],
+                vec![Constraint::TransitionCost {
+                    from_category: "x".into(),
+                    to_category: "y".into(),
+                    cost_ms: 5,
+                }],
+                none(),
+                Unstated::Constraint { index: 0 },
+            ),
+            (
+                plain(),
+                vec![machine()],
+                vec![Constraint::capacity("M1", 0)],
+                none(),
+                Unstated::Constraint { index: 0 },
+            ),
+            (
+                plain(),
+                vec![machine().with_calendar(shift())],
+                vec![],
+                none(),
+                Unstated::ResourceCalendar {
+                    resource_id: resource_id(),
+                },
+            ),
+            (
+                plain(),
+                vec![machine().with_companion("R"), Resource::new("R", "Robot")],
+                vec![],
+                none(),
+                Unstated::Companions {
+                    resource_id: resource_id(),
+                },
+            ),
+            (
+                two(&|a| a.with_calendar(shift())),
+                vec![machine()],
+                vec![],
+                none(),
+                Unstated::ActivityCalendar {
+                    activity_id: activity_id(),
+                },
+            ),
+            (
+                two(&|a| a.with_requirement(ResourceRequirement::new("Operator"))),
+                vec![machine(), Resource::new("W1", "Operator")],
+                vec![],
+                none(),
+                Unstated::SeveralResources {
+                    activity_id: activity_id(),
+                },
+            ),
+            (
+                plain(),
+                vec![machine().with_capacity(2)],
+                vec![],
+                none(),
+                Unstated::Capacity {
+                    resource_id: resource_id(),
+                },
+            ),
+            (
+                two(&|a| a.with_split(Split::new(2))),
+                vec![machine()],
+                vec![],
+                none(),
+                Unstated::Split {
+                    activity_id: activity_id(),
+                },
+            ),
+        ];
+        for (tasks, resources, constraints, matrices, expected) in cases {
+            let problem = Problem::new(tasks, resources).expect("a valid problem");
+            let builder = ScheduleCpBuilder::new(&problem)
+                .with_constraints(constraints)
+                .with_transition_matrices(matrices);
+            assert_eq!(builder.unstated(), std::slice::from_ref(&expected));
+            let (schedule, status) = exact(&builder);
+            if expected.narrows() {
+                assert_eq!(status, SolverStatus::Feasible, "{expected:?}");
+                assert_eq!(schedule.makespan_ms(), 20, "{expected:?}");
+            } else {
+                assert_eq!(status, SolverStatus::Unknown, "{expected:?}");
+                assert!(schedule.assignments.is_empty(), "{expected:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_changes_nothing_is_not_listed() {
+        // One activity on the resource: no transition; two of usage 2 on
+        // capacity 3 exclude each other; a limit that admits each of them.
+        let problem = Problem::new(
+            vec![
+                Task::new("A").with_activity(
+                    Activity::new("A1", "A", 0)
+                        .with_process_time(10)
+                        .with_requirement(ResourceRequirement::new("Machine").with_usage(2)),
+                ),
+                Task::new("B").with_activity(
+                    Activity::new("B1", "B", 0)
+                        .with_process_time(10)
+                        .with_requirement(ResourceRequirement::new("Machine").with_usage(2)),
+                ),
+                Task::new("C").with_activity(on("C1", "C", &["M2"])),
+            ],
+            vec![
+                Resource::new("M1", "Machine").with_capacity(3),
+                Resource::new("M2", "Press"),
+            ],
+        )
+        .expect("a valid problem");
+        let builder = ScheduleCpBuilder::new(&problem)
+            .with_constraints(vec![
+                Constraint::capacity("M1", 2),
+                Constraint::NoOverlap {
+                    resource_id: "M1".into(),
+                    activity_ids: vec!["A1".into(), "B1".into()],
+                },
+            ])
+            .with_transition_matrices(
+                TransitionMatrixCollection::new()
+                    .with_matrix(crate::models::TransitionMatrix::new("change", "M2")),
+            );
+        assert_eq!(builder.unstated(), []);
+        let (schedule, status) = exact(&builder);
+        assert_eq!(status, SolverStatus::Optimal);
+        assert_eq!(schedule.makespan_ms(), 20);
+    }
+
+    #[test]
+    fn an_activity_without_resources_is_time_of_its_own() {
+        let problem = Problem::new(
+            vec![Task::new("A")
+                .with_activity(on("A1", "A", &["M1"]))
+                .with_activity(Activity::new("DRY", "A", 1).with_process_time(5))],
+            vec![Resource::new("M1", "Machine")],
+        )
+        .expect("a valid problem");
+        let builder = ScheduleCpBuilder::new(&problem);
+        let (schedule, status) = exact(&builder);
+        assert_eq!(status, SolverStatus::Optimal);
+        assert_eq!(schedule.assignments.len(), 1);
+        let span = schedule.time_only_for_activity("DRY").expect("placed");
+        assert_eq!((span.start_ms, span.end_ms), (10, 15));
+        // Read back whole.
+        assert_eq!(builder.incumbent(&schedule).intervals.len(), 2);
+    }
+
+    /// The optimum within time windows is the best of every order on the
+    /// machine, and no order fitting is `Infeasible`.
+    #[test]
+    fn time_windows_bound_the_exact_optimum() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n) as i64
+        };
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let (mut solved, mut none) = (0, 0);
+        for _ in 0..200 {
+            let jobs: Vec<(i64, i64, i64)> = (0..3)
+                .map(|_| {
+                    let (time, opens) = (1 + next(9), next(15));
+                    (time, opens, opens + time + next(15))
+                })
+                .collect();
+            let best = orders
+                .iter()
+                .filter_map(|order| {
+                    order.iter().try_fold(0, |t, &j| {
+                        let (time, opens, closes) = jobs[j];
+                        let end = opens.max(t) + time;
+                        (end <= closes).then_some(end)
+                    })
+                })
+                .min();
+            let tasks = jobs
+                .iter()
+                .enumerate()
+                .map(|(j, &(time, ..))| {
+                    let id = format!("J{j}");
+                    Task::new(&id).with_activity(on(&id, &id, &["M1"]).with_process_time(time))
+                })
+                .collect();
+            let problem =
+                Problem::new(tasks, vec![Resource::new("M1", "Machine")]).expect("a valid problem");
+            let windows = jobs
+                .iter()
+                .enumerate()
+                .map(|(j, &(_, opens, closes))| Constraint::TimeWindow {
+                    activity_id: format!("J{j}"),
+                    start_ms: opens,
+                    end_ms: closes,
+                })
+                .collect();
+            let (schedule, status) =
+                exact(&ScheduleCpBuilder::new(&problem).with_constraints(windows));
+            match best {
+                Some(best) => {
+                    assert_eq!(status, SolverStatus::Optimal, "{jobs:?}");
+                    assert_eq!(schedule.makespan_ms(), best, "{jobs:?}");
+                    solved += 1;
+                }
+                None => {
+                    assert_eq!(status, SolverStatus::Infeasible, "{jobs:?}");
+                    none += 1;
+                }
+            }
+        }
+        assert!(solved > 20 && none > 20, "{solved} {none}");
+    }
+
+    #[test]
+    fn a_time_window_at_the_ends_of_time_is_only_infeasible() {
+        let problem = Problem::new(
+            vec![Task::new("A").with_activity(on("A1", "A", &["M1", "M2"]))],
+            vec![
+                Resource::new("M1", "Machine"),
+                Resource::new("M2", "Machine"),
+            ],
+        )
+        .expect("a valid problem");
+        for (start_ms, end_ms, status) in [
+            (i64::MIN, i64::MAX, SolverStatus::Optimal),
+            (i64::MAX, i64::MAX, SolverStatus::Infeasible),
+            (i64::MIN, i64::MIN, SolverStatus::Infeasible),
+            (0, 9, SolverStatus::Infeasible),
+        ] {
+            let builder =
+                ScheduleCpBuilder::new(&problem).with_constraints(vec![Constraint::TimeWindow {
+                    activity_id: "A1".into(),
+                    start_ms,
+                    end_ms,
+                }]);
+            assert_eq!(exact(&builder).1, status, "[{start_ms}, {end_ms})");
+        }
     }
 }

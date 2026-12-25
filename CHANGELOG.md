@@ -8,6 +8,25 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Added
+
+- `ScheduleCpBuilder::unstated()` lists the inputs the CP model does not state as given (`cp::Unstated`), each with the
+  activity, resource or constraint it is.
+- The CP model keeps `Constraint::TimeWindow`, as bounds of the activity's interval.
+- An activity that a `Constraint::NoOverlap` names still chooses among its resources in the CP model, and the exact
+  solver searches it: one activity at a time holds on every resource there already.
+
+### Fixed
+
+- `ScheduleCpBuilder::solve` no longer calls the optimum of a smaller problem `Optimal`. Transition matrices,
+  calendars, companions, a second resource and the constraints `Synchronize` and `TransitionCost` were dropped without
+  a word, and the schedule that ignored them came back as proven optimal; now `solve` returns no schedule and the status
+  `Unknown` for them. A resource that could carry two activities at once, an activity held to one of its resources and
+  a splittable activity still give a schedule, as `Feasible`.
+- An activity without resources in a CP schedule is in `Schedule::time_only`, as `SimpleScheduler` gives it, instead of
+  an assignment to a resource with an empty id; `incumbent` reads it back.
+- The README said that a GA or CP schedule reports its breaches in `Schedule::violations`; only `SimpleScheduler` does.
+
 ## [0.39.0] - 2026-12-25
 
 ### Added

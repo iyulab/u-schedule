@@ -20,7 +20,7 @@
 //! This crate depends on `u-metaheur` and `u-numflow`, and contains only scheduling
 //! domain logic — no nesting, packing, or manufacturing concepts.
 //!
-//! # Solver enforcement matrix (0.4.0)
+//! # Solver enforcement matrix
 //!
 //! Model expressiveness and solver enforcement are distinct. What each
 //! execution path actually enforces:
@@ -29,13 +29,17 @@
 //! |---|---|---|---|
 //! | Fixed-assignment seeding (pin) [^pin-setup] | ✅ | ❌ | ❌ |
 //! | Resource eligibility (listed candidates, else requirement type; required skills) | ✅ | ✅ | ✅ |
-//! | Multi-requirement simultaneous hold | ✅ | ❌ (single resource per activity) | ❌ (first eligible resource) |
-//! | Resource calendar | ✅ | ❌ | ❌ |
-//! | Capacity > 1 | ✅ | ❌ | ❌ |
-//! | Setup/teardown duration components | ✅ | ❌ | ❌ |
-//! | `TransitionMatrix` sequence-dependent setup | ✅ | ✅ | ❌ |
-//! | `Constraint::{TimeWindow, Synchronize}` | validated only | validated only | ❌ (skipped) |
-//! | `Constraint::TransitionCost` | ❌ (unsupported) | ❌ | ❌ |
+//! | Multi-requirement simultaneous hold | ✅ | ❌ (single resource per activity) | refused |
+//! | Resource calendar | ✅ | ❌ | refused |
+//! | Capacity > 1 | ✅ | ❌ | one at a time, never `Optimal` |
+//! | Setup/teardown duration components | ✅ | ✅ | ✅ |
+//! | `TransitionMatrix` sequence-dependent setup | ✅ | ✅ | refused |
+//! | `Constraint::TimeWindow` | validated only | validated only | ✅ |
+//! | `Constraint::Synchronize` | validated only | validated only | refused |
+//! | `Constraint::TransitionCost` | ❌ (unsupported) | ❌ | refused |
+//!
+//! *Refused*: [`cp::ScheduleCpBuilder::solve`] returns no schedule and the
+//! status `Unknown`, and [`cp::ScheduleCpBuilder::unstated`] names the input.
 //!
 //! Every [`scheduler::SimpleScheduler`] result self-annotates via
 //! [`scheduler::check_schedule`], so `Schedule::is_valid()` is
