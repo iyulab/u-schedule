@@ -97,7 +97,7 @@ assert!(!rule.reads().contains(ContextFields::NEXT_QUEUE));
 
 Measured on Taillard's 40 job-shop instances `ta01`–`ta40` (15×15 to 30×15),
 makespan gap to the optimum or best known upper bound, mean over instances
-(`examples/taillard.rs`):
+(`examples/taillard.rs`, in the package too):
 
 | Rule | Gap |
 |------|-----|
@@ -109,6 +109,11 @@ makespan gap to the optimum or best known upper bound, mean over instances
 | LPT | 44.2 % |
 | LWKR | 47.9 % |
 | GA (population 50, 200 generations, seed 1) | 3.5 % |
+
+Measured December 2026 on the code after version 0.39.0, AMD Ryzen 5 3500U, Windows 11, one thread per
+run; instances and reference values (17 optima, 23 upper bounds) from the
+[JSPLIB](https://github.com/tamy0612/JSPLIB) collection as of October 2026. Every schedule passed the
+crate's own feasibility check.
 
 The rules take milliseconds; the GA about 16 s per instance here. Its first
 population holds the rules' schedules (MWKR, SPT, LPT, FIFO, LWKR, and EDD and
@@ -140,6 +145,32 @@ candidates -- where on that resource the longest path through it is shortest
 order. On Brandimarte's ten instances (`examples/taillard.rs` reads the
 `.fjs` format; 200 generations, seed 1) the mean gap to the best known
 makespans is 0.45 %, six of the ten at the best known.
+
+### Next to OR-Tools CP-SAT
+
+The same machine, 60 s per instance, 16 job shops picked by size from JSPLIB (36 to 1000 activities) and
+Brandimarte's ten flexible ones, the rules of the comparison fixed before it was run. `CP` is the exact
+search (`ScheduleCpBuilder` with u-metaheur's `BranchAndBoundSolver`, no starting schedule), `GA` the
+genetic algorithm above:
+
+| | Job shop: proven optimal | mean gap | Flexible: proven optimal | mean gap |
+|---|---|---|---|---|
+| `CP`, one thread | 4 of 16 | 4.75 % | 2 of 10 | 14.89 % |
+| `GA`, one thread, seeds 1 to 5 | – | 2.54 % (2.36–2.69) | – | 0.43 % (0.21–0.56) |
+| CP-SAT, one worker | 7 of 16 | 5.04 % | 4 of 10 | 5.28 % |
+| CP-SAT, eight workers | 9 of 16 | 2.58 % | 8 of 10 | 1.94 % |
+
+- **CP-SAT proves more.** Where the proof matters, or the shop is small, use it: on the seven job shops of
+  at most 225 activities its mean gap was 0.36 % with one worker, the GA's 0.71 %.
+- **On one thread the GA's schedules were better on average**, from the larger job shops and the flexible
+  ones. One worker is not how CP-SAT is meant to run -- its workers search in different ways -- and with
+  eight, on eight times the processor, it is level on the job shops.
+- **Do not use `CP` alone on a flexible shop**: start it from the GA's schedule (`with_incumbent`).
+
+CP-SAT 9.15.6755 with the textbook model (intervals, one no-overlap per machine, optional intervals for
+the choices), no hints, other settings at their defaults. `CP` is version 0.36.0, `GA` the code after
+0.37.1, December 2026. The eight-worker runs were added after the comparison, and are not part of
+its fixed rules. One machine, 26 instances, one time limit.
 
 ## GA Encoding
 

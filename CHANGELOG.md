@@ -8,6 +8,13 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Documentation
+
+- The README's job-shop table says what it was measured with -- version, date, machine, source of the instances -- and is
+  measured again (no value changed). A comparison with OR-Tools CP-SAT on 26 instances stands next to it: CP-SAT proves
+  more optima, the GA's schedules are better on one thread.
+- The package holds `examples/taillard.rs`, the program behind the table.
+
 ### Added
 
 - `ScheduleCpBuilder::unstated()` lists the inputs the CP model does not state as given (`cp::Unstated`), each with the
