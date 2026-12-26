@@ -8,6 +8,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-26
+
 ### Added
 
 - `Schedule::decision_order()` lists the activities in the order the dispatcher took them, and
