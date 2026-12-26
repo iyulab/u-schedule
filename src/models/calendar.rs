@@ -198,61 +198,135 @@ fn joint_available(calendars: &[&Calendar], start_ms: i64) -> IntervalSet<i64> {
 /// # Complexity
 /// O(W log W) over the calendars' windows and blocked periods.
 pub fn joint_work_end(calendars: &[&Calendar], start_ms: i64, work_ms: i64) -> Option<i64> {
-    JointTime::new(calendars, start_ms).work_end(start_ms, work_ms)
+    let times: Vec<WorkingTime> = calendars.iter().map(|c| WorkingTime::new(c)).collect();
+    let times: Vec<&WorkingTime> = times.iter().collect();
+    joint_resumable(&times, start_ms, work_ms)
+        .and_then(|(start, end)| (start == start_ms).then_some(end))
 }
 
-/// The joint working time of some calendars from an instant on, laid out
-/// once so that many starts can be tried against it —
-/// [`joint_work_end`] for each start would lay it out again every time.
+/// A calendar laid out to be asked many times: where work can go, found by
+/// binary search instead of over every window and blocked period.
 #[derive(Debug, Clone)]
-pub(crate) struct JointTime {
-    /// The joint working stretches, ordered and disjoint.
+pub(crate) struct WorkingTime {
+    /// The stretches work without a pause must lie within — each window less the
+    /// blocked periods. Starts and ends both increase: a stretch inside another
+    /// is left out, one that touches the next is not joined to it (a window's
+    /// boundary is a hard break, [`Calendar::interval_fits`]).
+    spans: Vec<(i64, i64)>,
+    /// The available instants, ordered and disjoint: `spans` joined where they meet.
     pieces: Vec<(i64, i64)>,
 }
 
-impl JointTime {
-    /// The joint working time of `calendars` from `from_ms` on.
-    pub(crate) fn new(calendars: &[&Calendar], from_ms: i64) -> Self {
-        Self {
-            pieces: joint_available(calendars, from_ms).iter().collect(),
-        }
-    }
-
-    /// Whether the calendars never work together from the start on.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.pieces.is_empty()
-    }
-
-    /// Where a stretch starts at or after `from_ms`, in order — the instants
-    /// work can first start in.
-    pub(crate) fn starts_from(&self, from_ms: i64) -> impl Iterator<Item = i64> + '_ {
-        self.pieces
-            .iter()
-            .filter(move |&&(_, e)| e > from_ms)
-            .map(move |&(s, _)| s.max(from_ms))
-    }
-
-    /// [`joint_work_end`] for `start_ms`, which must not be before the
-    /// instant this was laid out from.
-    pub(crate) fn work_end(&self, start_ms: i64, work_ms: i64) -> Option<i64> {
-        let at = self.pieces.partition_point(|&(_, e)| e <= start_ms);
-        let &(s, _) = self.pieces.get(at)?;
-        if s > start_ms {
-            return None; // in a pause
-        }
-        if work_ms <= 0 {
-            return Some(start_ms);
-        }
-        let mut left = work_ms;
-        for (k, &(piece_start, e)) in self.pieces[at..].iter().enumerate() {
-            let s = if k == 0 { start_ms } else { piece_start };
-            let len = e - s;
-            if len >= left {
-                return Some(s + left);
+impl WorkingTime {
+    /// O((W + B) log (W + B)) over the windows and blocked periods.
+    pub(crate) fn new(calendar: &Calendar) -> Self {
+        let sorted = |windows: &[TimeWindow]| {
+            let mut pairs: Vec<(i64, i64)> = windows
+                .iter()
+                .filter(|w| w.start_ms <= w.end_ms)
+                .map(|w| (w.start_ms, w.end_ms))
+                .collect();
+            pairs.sort_unstable();
+            pairs
+        };
+        let windows = if calendar.time_windows.is_empty() {
+            vec![(i64::MIN, i64::MAX)]
+        } else {
+            sorted(&calendar.time_windows)
+        };
+        let blocked = sorted(&calendar.blocked_periods);
+        let mut cut: Vec<(i64, i64)> = Vec::with_capacity(windows.len() + blocked.len());
+        // Blocked periods that end by the start of a window end by the start of the next.
+        let mut first = 0;
+        for (start, end) in windows {
+            while first < blocked.len() && blocked[first].1 <= start {
+                first += 1;
             }
-            left -= len;
+            let mut from = start;
+            for &(b_start, b_end) in &blocked[first..] {
+                if b_start >= end {
+                    break;
+                }
+                if b_end <= start {
+                    continue;
+                }
+                if from <= b_start {
+                    cut.push((from, b_start));
+                }
+                from = from.max(b_end);
+            }
+            if from <= end {
+                cut.push((from, end));
+            }
         }
-        None
+        cut.sort_unstable_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
+        let mut spans: Vec<(i64, i64)> = Vec::with_capacity(cut.len());
+        for (s, e) in cut {
+            if spans.last().is_none_or(|&(_, last)| e > last) {
+                spans.push((s, e));
+            }
+        }
+        let mut pieces: Vec<(i64, i64)> = Vec::with_capacity(spans.len());
+        for &(s, e) in spans.iter().filter(|(s, e)| s < e) {
+            match pieces.last_mut() {
+                Some(last) if s <= last.1 => last.1 = e,
+                _ => pieces.push((s, e)),
+            }
+        }
+        Self { spans, pieces }
+    }
+
+    /// The earliest start from `from_ms` on of `duration_ms` without a pause
+    /// ([`Calendar::interval_fits`]), or `None` if no stretch is that long.
+    pub(crate) fn earliest(&self, from_ms: i64, duration_ms: i64) -> Option<i64> {
+        let end = from_ms.checked_add(duration_ms)?;
+        let at = self.spans.partition_point(|&(_, e)| e < end);
+        self.spans[at..].iter().find_map(|&(s, e)| {
+            let start = s.max(from_ms);
+            (e.saturating_sub(start) >= duration_ms).then_some(start)
+        })
+    }
+}
+
+/// The first stretch from `from_ms` on in which all of `times` are available
+/// (none: every instant is).
+fn next_joint_stretch(times: &[&WorkingTime], from_ms: i64) -> Option<(i64, i64)> {
+    let mut start = from_ms;
+    'moved: loop {
+        let mut end = i64::MAX;
+        for time in times {
+            let at = time.pieces.partition_point(|&(_, e)| e <= start);
+            let &(s, e) = time.pieces.get(at)?;
+            if s > start {
+                start = s;
+                continue 'moved;
+            }
+            end = end.min(e);
+        }
+        return (start < end).then_some((start, end));
+    }
+}
+
+/// The earliest `[start, end)` from `from_ms` on in which `work_ms` of work runs
+/// while all of `times` are available, pausing otherwise; it starts in working
+/// time, not in a pause. `None` if they never offer that much.
+pub(crate) fn joint_resumable(
+    times: &[&WorkingTime],
+    from_ms: i64,
+    work_ms: i64,
+) -> Option<(i64, i64)> {
+    let (start, mut end) = next_joint_stretch(times, from_ms)?;
+    if work_ms <= 0 {
+        return Some((start, start));
+    }
+    let (mut at, mut left) = (start, work_ms);
+    loop {
+        let len = end.saturating_sub(at);
+        if len >= left {
+            return Some((start, at + left));
+        }
+        left -= len;
+        (at, end) = next_joint_stretch(times, end)?;
     }
 }
 

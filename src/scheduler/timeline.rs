@@ -5,23 +5,22 @@
 //! resource's availability calendar and unit capacity.
 //!
 //! # Algorithm
-//! Candidate-point search: a feasible earliest start is either `from`,
-//! an availability-window start, a blocked-period end, or a booking end.
-//! Each candidate is checked with `Calendar::interval_fits` and the units
-//! booked at once against capacity. O((W+B+K)²) per query
-//! (W windows, B blocks, K bookings) — fine for the greedy scheduler's
-//! workloads; verified against brute-force in property tests. A resource of
-//! capacity 1 — the common case — answers in O(log K) whether an interval
-//! is free (bookings kept by start, with the latest end so far), and with no
-//! calendar finds the earliest gap in one pass over the bookings after
-//! `from`.
+//! From the time asked about, on past whatever is in the way until nothing is:
+//! the calendar moves the start to the next stretch of working time long
+//! enough (binary search over the stretches, laid out once), a booking to
+//! where the units it holds come free. Both only move it later, over starts
+//! that cannot work, so where it stays is the earliest. A resource of capacity
+//! 1 — the common case — answers in O(log K) whether an interval is free
+//! (bookings kept by start, with the latest end so far) and finds a gap in one
+//! pass over the bookings after `from`; more units cost O(K²) for each booking
+//! passed in the worst case. Verified against trying every candidate start.
 //!
 //! # Reference
 //! Kolisch & Hartmann (1999), "Heuristic algorithms for solving the
 //! resource-constrained project scheduling problem" — serial schedule
 //! generation scheme (SGS) resource feasibility check.
 
-use crate::models::{Calendar, Resource, TimeWindow};
+use crate::models::{joint_resumable, Calendar, Resource, TimeWindow, WorkingTime};
 
 /// Booking ledger for one resource.
 #[derive(Debug, Clone)]
@@ -30,6 +29,8 @@ pub struct ResourceTimeline {
     pub resource_id: String,
     capacity: i32,
     calendar: Option<Calendar>,
+    /// `calendar`, laid out to be searched.
+    working: Option<WorkingTime>,
     /// Each booking and the units it takes, by start.
     bookings: Vec<(TimeWindow, i32)>,
     /// The latest end among `bookings[..=i]`.
@@ -48,6 +49,7 @@ impl ResourceTimeline {
             resource_id: resource.id.clone(),
             capacity: resource.capacity.max(1),
             calendar: resource.calendar.clone(),
+            working: resource.calendar.as_ref().map(WorkingTime::new),
             bookings: Vec::new(),
             latest_end_to: Vec::new(),
             gapless: 0,
@@ -77,12 +79,24 @@ impl ResourceTimeline {
         if units > self.capacity {
             return None; // never fits — no need to search
         }
-        if self.capacity == 1 && self.calendar.is_none() {
-            return Some(self.earliest_gap(from_ms, duration_ms));
+        let mut t = from_ms;
+        loop {
+            if let Some(working) = &self.working {
+                t = working.earliest(t, duration_ms)?;
+            }
+            if self.capacity == 1 {
+                let gap = self.earliest_gap(t, duration_ms);
+                if gap == t || self.working.is_none() {
+                    return Some(gap);
+                }
+                t = gap;
+            } else {
+                match self.held_until(t, t.checked_add(duration_ms)?, units) {
+                    None => return Some(t),
+                    Some(later) => t = later,
+                }
+            }
         }
-        self.start_candidates(from_ms)
-            .into_iter()
-            .find(|&t| self.fits(t, duration_ms, units))
     }
 
     /// The earliest `[start, end)` from `from_ms` on in which `work_ms` of work
@@ -99,28 +113,43 @@ impl ResourceTimeline {
                 .earliest_fit(from_ms, work_ms, units)
                 .map(|t| (t, t + work_ms));
         }
-        let calendars: Vec<&Calendar> = self.calendar.iter().collect();
-        let joint = crate::models::JointTime::new(&calendars, from_ms);
-        self.start_candidates(from_ms).into_iter().find_map(|t| {
-            let end = joint.work_end(t, work_ms)?;
-            self.capacity_ok(t, end, units).then_some((t, end))
-        })
+        let working: Vec<&WorkingTime> = self.working.iter().collect();
+        let mut from = from_ms;
+        loop {
+            let (start, end) = joint_resumable(&working, from, work_ms)?;
+            match self.held_until(start, end, units) {
+                None => return Some((start, end)),
+                Some(later) => from = later,
+            }
+        }
     }
 
-    /// The instants at or after `from_ms` at which an interval can first start
-    /// here: `from_ms`, a window start, a blocked-period end, a booking end —
-    /// in increasing order.
-    pub(crate) fn start_candidates(&self, from_ms: i64) -> Vec<i64> {
-        let mut candidates: Vec<i64> = vec![from_ms];
-        if let Some(cal) = &self.calendar {
-            candidates.extend(cal.time_windows.iter().map(|w| w.start_ms));
-            candidates.extend(cal.blocked_periods.iter().map(|b| b.end_ms));
+    /// `None` when `units` (no more than the capacity) are free over
+    /// `[start_ms, end_ms)`; otherwise a later instant, before which no span
+    /// starting after `start_ms` and ending no earlier than `end_ms` is free
+    /// either.
+    pub(crate) fn held_until(&self, start_ms: i64, end_ms: i64, units: i32) -> Option<i64> {
+        if self.capacity_ok(start_ms, end_ms, units) {
+            return None;
         }
-        candidates.extend(self.bookings.iter().map(|(b, _)| b.end_ms));
-        candidates.retain(|&t| t >= from_ms);
-        candidates.sort_unstable();
-        candidates.dedup();
-        candidates
+        if self.capacity == 1 {
+            // Every booking that starts before the span's end starts before a later one's.
+            let before_end = self.bookings.partition_point(|(b, _)| b.start_ms < end_ms);
+            return Some(self.latest_end_to[before_end - 1]);
+        }
+        // Until a booking ends, starting later only meets more of them.
+        let next_end = self
+            .bookings
+            .iter()
+            .map(|(b, _)| b.end_ms)
+            .filter(|&end| end > start_ms)
+            .min();
+        Some(next_end.expect("a span within the capacity is held up by a booking"))
+    }
+
+    /// The working time of the resource's calendar, if it has one.
+    pub(crate) fn working(&self) -> Option<&WorkingTime> {
+        self.working.as_ref()
     }
 
     /// The resource's calendar, if it has one.
@@ -243,11 +272,6 @@ impl ResourceTimeline {
     /// The units booked at once over [start, end), plus `units`, stay within
     /// capacity.
     fn capacity_ok(&self, start_ms: i64, end_ms: i64, units: i32) -> bool {
-        let overlapping: Vec<&(TimeWindow, i32)> = self
-            .bookings
-            .iter()
-            .filter(|(b, _)| b.start_ms < end_ms && start_ms < b.end_ms)
-            .collect();
         let room = self.capacity - units;
         if room < 0 {
             return false;
@@ -255,6 +279,11 @@ impl ResourceTimeline {
         if self.capacity == 1 {
             return !self.overlapped(start_ms, end_ms);
         }
+        let overlapping: Vec<&(TimeWindow, i32)> = self
+            .bookings
+            .iter()
+            .filter(|(b, _)| b.start_ms < end_ms && start_ms < b.end_ms)
+            .collect();
         if overlapping.iter().map(|(_, u)| u).sum::<i32>() <= room {
             return true;
         }
@@ -348,6 +377,103 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The answers are the first of the instants a start can open at — the time asked about,
+    /// a window's start, a blocked period's end, a booking's end — that works, on calendars
+    /// whose windows overlap, touch, nest or come in any order.
+    #[test]
+    fn with_a_calendar_the_earliest_start_is_the_first_candidate_that_works() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: i64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as i64
+        };
+        let (mut found, mut refused) = (0, 0);
+        for _ in 0..4_000 {
+            let mut cal = Calendar::new("C");
+            let mut at = next(100);
+            for _ in 0..next(9) {
+                let len = next(300);
+                cal = cal.with_window(at, at + len);
+                at += match next(4) {
+                    0 => len,           // touches the next
+                    1 => next(len + 1), // overlaps it, or holds it
+                    _ => len + next(200),
+                };
+            }
+            for _ in 0..next(5) {
+                let start = next(1_500);
+                cal = cal.with_blocked(start, start + next(200));
+            }
+            for k in (1..cal.time_windows.len()).rev() {
+                cal.time_windows.swap(k, next(k as i64 + 1) as usize);
+            }
+            let capacity = 1 + next(3) as i32;
+            let mut tl = ResourceTimeline::new(
+                &Resource::new("M1", "Machine")
+                    .with_capacity(capacity)
+                    .with_calendar(cal.clone()),
+            );
+            for _ in 0..next(10) {
+                let start = next(1_500);
+                tl.book(
+                    start,
+                    start + 1 + next(200),
+                    1 + next(capacity as i64) as i32,
+                );
+            }
+            for _ in 0..8 {
+                let from = next(1_600);
+                let units = 1 + next(capacity as i64) as i32;
+                let duration = [0, 1, next(80), next(400)][next(4) as usize];
+                let mut candidates: Vec<i64> = std::iter::once(from)
+                    .chain(cal.time_windows.iter().map(|w| w.start_ms))
+                    .chain(cal.blocked_periods.iter().map(|b| b.end_ms))
+                    .chain(tl.bookings.iter().map(|(b, _)| b.end_ms))
+                    .filter(|&t| t >= from)
+                    .collect();
+                candidates.sort_unstable();
+                let fit = candidates
+                    .iter()
+                    .copied()
+                    .find(|&t| tl.fits(t, duration, units));
+                assert_eq!(
+                    tl.earliest_fit(from, duration, units),
+                    fit,
+                    "{tl:?} from {from} for {duration} of {units}"
+                );
+                // Work that pauses, its end counted out instant by instant.
+                let paused = candidates.iter().find_map(|&t| {
+                    if !cal.is_working_time(t) {
+                        return None;
+                    }
+                    let mut left = duration;
+                    let mut end = t;
+                    while left > 0 {
+                        if end > 3_000 && !cal.time_windows.is_empty() {
+                            return None;
+                        }
+                        left -= i64::from(cal.is_working_time(end));
+                        end += 1;
+                    }
+                    tl.is_free(t, end, units).then_some((t, end))
+                });
+                assert_eq!(
+                    tl.earliest_resumable(from, duration, units),
+                    paused,
+                    "{tl:?} from {from} for {duration} of {units}, pausing"
+                );
+                if fit.is_some() {
+                    found += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+        assert!(found > 5_000 && refused > 1_000, "{found} {refused}");
     }
 
     #[test]

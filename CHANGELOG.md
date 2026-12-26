@@ -15,6 +15,12 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
   more optima, the GA's schedules are better on one thread.
 - The package holds `examples/taillard.rs`, the program behind the table.
 
+### Changed
+
+- Placing work on a resource with a calendar no longer goes over every window for every question: the working time is laid
+  out once and searched. A dispatch of 3,500 activities on 46 machines with 280 windows each takes a quarter of the time,
+  resumable work and resources of several units included, and gives the same schedule.
+
 ### Added
 
 - `ScheduleCpBuilder::unstated()` lists the inputs the CP model does not state as given (`cp::Unstated`), each with the

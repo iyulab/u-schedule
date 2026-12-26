@@ -312,6 +312,20 @@ impl SimpleScheduler {
     /// Kolisch (1996), parallel schedule generation; Kolisch & Hartmann
     /// (1999) for the resource-feasibility check.
     pub fn schedule(&self, problem: &Problem, start_time_ms: i64) -> Schedule {
+        let mut schedule = self.place_all(problem, start_time_ms);
+        let input = super::feasibility::FeasibilityInput {
+            tasks: problem.tasks(),
+            resources: problem.resources(),
+            constraints: &[],
+        };
+        super::feasibility::annotate_schedule(&mut schedule, &input);
+        schedule
+    }
+
+    /// [`schedule`](Self::schedule) without its check: the assignments in the order they were
+    /// decided (the pinned ones first), no violation reported. A search that places the same
+    /// problem over and over needs the check only of the schedule it hands back.
+    pub(crate) fn place_all(&self, problem: &Problem, start_time_ms: i64) -> Schedule {
         let (tasks, resources) = (problem.tasks(), problem.resources());
         let mut schedule = Schedule::new();
         let mut timelines: HashMap<String, ResourceTimeline> = resources
@@ -705,13 +719,6 @@ impl SimpleScheduler {
                 .collect();
             cursor[i] += 1;
         }
-
-        let input = super::feasibility::FeasibilityInput {
-            tasks,
-            resources,
-            constraints: &[],
-        };
-        super::feasibility::annotate_schedule(&mut schedule, &input);
         schedule
     }
 
@@ -1131,40 +1138,36 @@ impl SimpleScheduler {
                 )
             })
             .collect();
-        // The activity's own working time joins its resources'.
-        let calendars: Vec<&crate::models::Calendar> = selected
-            .iter()
-            .map(|(tl, _)| *tl)
-            .chain(own)
-            .filter_map(ResourceTimeline::calendar)
-            .collect();
-        // Laid out once: every candidate start is tried against it.
-        let joint = crate::models::JointTime::new(&calendars, t);
-        if joint.is_empty() {
-            return None; // they never work together
+        if selected.iter().any(|(tl, usage)| *usage > tl.capacity()) {
+            return None; // never fits
         }
-        let mut candidates: Vec<i64> = selected
+        // The activity's own working time joins its resources'.
+        let working: Vec<&crate::models::WorkingTime> = selected
             .iter()
             .map(|(tl, _)| *tl)
             .chain(own)
-            .flat_map(|tl| tl.start_candidates(t))
-            .chain(joint.starts_from(t))
+            .filter_map(ResourceTimeline::working)
             .collect();
-        candidates.sort_unstable();
-        candidates.dedup();
-        candidates.into_iter().find_map(|start| {
-            let end = joint.work_end(start, work_ms)?;
-            selected
+        let mut from = t;
+        loop {
+            let (start_ms, end_ms) = crate::models::joint_resumable(&working, from, work_ms)?;
+            let held = selected
                 .iter()
-                .all(|(tl, usage)| tl.is_free(start, end, *usage))
-                .then(|| Placement {
-                    start_ms: start,
-                    end_ms: end,
-                    selections: selections.clone(),
-                    companions: companions.clone(),
-                    parts: Vec::new(),
-                })
-        })
+                .filter_map(|(tl, usage)| tl.held_until(start_ms, end_ms, *usage))
+                .max();
+            match held {
+                Some(later) => from = later,
+                None => {
+                    return Some(Placement {
+                        start_ms,
+                        end_ms,
+                        selections,
+                        companions,
+                        parts: Vec::new(),
+                    })
+                }
+            }
+        }
     }
 
     /// Schedules from a request.
