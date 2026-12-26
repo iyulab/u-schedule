@@ -538,6 +538,89 @@ mod tests {
         }
     }
 
+    /// A plan's own order gives the plan back, whatever decided it, and gives the rest of it
+    /// once what had started by some time is pinned.
+    #[test]
+    fn the_order_of_a_plan_gives_the_plan_back() {
+        for seed in 1..=20 {
+            let problem = shop(seed, 14);
+            let ruled =
+                SimpleScheduler::new().with_rule_engine(RuleEngine::new().with_rule(rules::Cr));
+            let searched = DispatchSearch::new(ruled.clone(), config())
+                .with_tardiness_weight(1.0)
+                .search(&problem, 0)
+                .expect("a valid search")
+                .schedule;
+            for plan in [ruled.schedule(&problem, 0), searched] {
+                let follow = SimpleScheduler::new().with_decision_order(plan.decision_order());
+                let again = follow.schedule(&problem, 0);
+                assert_eq!(
+                    format!("{:?}", again.assignments),
+                    format!("{:?}", plan.assignments)
+                );
+
+                let now = plan.makespan_ms() / 3;
+                let started = |a: &&crate::models::Assignment| a.start_ms < now;
+                let pins: Vec<_> = plan.assignments.iter().filter(started).cloned().collect();
+                assert!(!pins.is_empty() && pins.len() < plan.assignments.len());
+                let rest = follow.with_fixed_assignments(pins).schedule(&problem, now);
+                let spans = |s: &Schedule| {
+                    let mut spans: Vec<_> = s
+                        .assignments
+                        .iter()
+                        .map(|a| {
+                            (
+                                a.activity_id.clone(),
+                                a.resource_id.clone(),
+                                a.start_ms,
+                                a.end_ms,
+                            )
+                        })
+                        .collect();
+                    spans.sort();
+                    spans
+                };
+                assert_eq!(spans(&rest), spans(&plan));
+            }
+        }
+    }
+
+    /// Placing a generation on several threads (the `parallel` feature) changes nothing of what
+    /// a seed gives.
+    #[test]
+    fn threads_do_not_change_what_a_seed_gives() {
+        for seed in 1..=5 {
+            let problem = shop(seed, 14);
+            let run = |parallel: bool| {
+                DispatchSearch::new(SimpleScheduler::new(), config().with_parallel(parallel))
+                    .with_tardiness_weight(0.5)
+                    .search(&problem, 0)
+                    .expect("a valid search")
+            };
+            let (one, many) = (run(false), run(true));
+            assert_eq!((one.cost, one.generations), (many.cost, many.generations));
+            assert_eq!(
+                format!("{:?}", one.schedule.assignments),
+                format!("{:?}", many.schedule.assignments)
+            );
+        }
+    }
+
+    /// What an order does not name comes after what it does, in input order; a name it repeats
+    /// or the problem does not have changes nothing.
+    #[test]
+    fn an_order_names_some_of_the_work() {
+        let problem = crowded(4);
+        let order = |ids: &[&str]| {
+            let scheduler = SimpleScheduler::new().with_decision_order(ids.iter().copied());
+            let schedule = scheduler.schedule(&problem, 0);
+            schedule.decision_order().join(" ")
+        };
+        assert_eq!(order(&["A2"]), "A2 A0 A1 A3");
+        assert_eq!(order(&["GONE", "A3", "A1", "A3"]), "A3 A1 A0 A2");
+        assert_eq!(order(&[]), "A0 A1 A2 A3");
+    }
+
     /// The keys reach every order of the tasks: on one machine the least total tardiness of
     /// all of them is found, from a rule that does not give it.
     #[test]

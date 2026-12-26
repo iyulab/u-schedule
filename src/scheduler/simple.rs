@@ -46,7 +46,8 @@ use std::collections::HashMap;
 use super::timeline::ResourceTimeline;
 use crate::dispatching::policy::SharedPolicy;
 use crate::dispatching::{
-    rules, ContextFields, Decision, RuleEngine, RulePolicy, SchedulingContext, DEFAULT_EPSILON,
+    comes_before, rules, ContextFields, Decision, RuleEngine, RulePolicy, SchedulingContext,
+    DEFAULT_EPSILON,
 };
 use crate::models::{
     transport_between, Activity, Assignment, Part, Resource, Schedule, Task, TimeOnlySpan,
@@ -167,6 +168,8 @@ enum Rules {
     /// the decision would start next counts), looked up by position. What a rule that reads
     /// nothing of the decision but such a key decides, without the rule engine and the context.
     Keys(Vec<Vec<f64>>),
+    /// The activity earliest in a given order: per activity id its place in it.
+    Order(HashMap<String, usize>),
 }
 
 impl SimpleScheduler {
@@ -229,6 +232,28 @@ impl SimpleScheduler {
     /// [`with_rule_engine`](Self::with_rule_engine).
     pub fn with_rule_policy(mut self, policy: impl RulePolicy + 'static) -> Self {
         self.rules = Rules::Policy(SharedPolicy(std::sync::Arc::new(policy)));
+        self
+    }
+
+    /// Decides each conflict by a given order of activities, the earliest in it first --
+    /// [`Schedule::decision_order`] of a plan, to follow that plan's decisions rather than its
+    /// clock. On the same problem from the same start it gives the same schedule; once times
+    /// have moved, or some of the work is pinned ([`with_fixed_assignments`](Self::with_fixed_assignments)),
+    /// it is the plan's order carried on from there.
+    ///
+    /// An activity the order does not name comes after all it does (ties: input order), and an
+    /// id that is not in the problem is passed over, so the order of a whole plan serves what is
+    /// left of it. Of an id named twice the first place counts. Replaces a
+    /// [`with_rule_engine`](Self::with_rule_engine) or [`with_rule_policy`](Self::with_rule_policy).
+    pub fn with_decision_order<S: Into<String>>(
+        mut self,
+        order: impl IntoIterator<Item = S>,
+    ) -> Self {
+        let mut places = HashMap::new();
+        for (place, id) in order.into_iter().enumerate() {
+            places.entry(id.into()).or_insert(place);
+        }
+        self.rules = Rules::Order(places);
         self
     }
 
@@ -424,7 +449,27 @@ impl SimpleScheduler {
             Rules::Priority => ContextFields::NONE,
             Rules::Engine(engine) => engine.reads(),
             Rules::Policy(_) => ContextFields::ALL,
-            Rules::Keys(_) => ContextFields::NONE,
+            Rules::Keys(_) | Rules::Order(_) => ContextFields::NONE,
+        };
+        // An order of activity ids is one key per activity, looked up once.
+        let ordered: Option<Vec<Vec<f64>>> = match &self.rules {
+            Rules::Order(places) => Some(
+                tasks
+                    .iter()
+                    .map(|task| {
+                        let place = |a: &Activity| places.get(&a.id).map(|&p| p as f64);
+                        task.activities
+                            .iter()
+                            .map(|a| place(a).unwrap_or(f64::INFINITY))
+                            .collect()
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let keys = match &self.rules {
+            Rules::Keys(keys) => Some(keys),
+            _ => ordered.as_ref(),
         };
         let mut quick: Vec<Option<i64>> = vec![None; tasks.len()];
         // Every activity passed so far, with when it ended — `None` for one
@@ -600,7 +645,7 @@ impl SimpleScheduler {
                 start_time_ms,
             );
             let candidates: Vec<usize> = conflict.iter().map(|&k| offers[k].0).collect();
-            let chosen = if let Rules::Keys(keys) = &self.rules {
+            let chosen = if let Some(keys) = keys {
                 lowest_key(keys, &candidates, &cursor)
             } else {
                 let per_decision;
@@ -617,7 +662,7 @@ impl SimpleScheduler {
                         });
                         &per_decision
                     }
-                    Rules::Keys(_) => unreachable!("decided by key above"),
+                    Rules::Keys(_) | Rules::Order(_) => unreachable!("decided by key above"),
                 };
                 engine
                     .best_of(tasks, &candidates, &context)
@@ -1234,7 +1279,7 @@ fn lowest_key(keys: &[Vec<f64>], candidates: &[usize], cursor: &[usize]) -> usiz
     let mut best_key = key(best);
     for &i in &candidates[1..] {
         let k = key(i);
-        if (k - best_key).abs() > DEFAULT_EPSILON * k.abs().max(best_key.abs()) && k < best_key {
+        if comes_before(k, best_key, DEFAULT_EPSILON) {
             best = i;
             best_key = k;
         }

@@ -8,6 +8,18 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Added
+
+- `Schedule::decision_order()` lists the activities in the order the dispatcher took them, and
+  `SimpleScheduler::with_decision_order` decides by such an order: a plan can be followed, or carried on around what
+  has started, when its times no longer hold.
+- The `parallel` feature: `DispatchSearch` and the genetic algorithms place a generation's schedules on several threads.
+
+### Fixed
+
+- A rule of your own that scores a task `f64::INFINITY` puts it after every task with a finite score. It tied with all
+  of them, so the order of the input decided.
+
 ### Changed
 
 - `DispatchSearch` also moves tasks around their slack -- the deadline less a multiple of the work left, the multiple

@@ -335,6 +335,25 @@ impl Schedule {
         self.violations.is_empty()
     }
 
+    /// The activities in the order the dispatcher took them, each once: a schedule of
+    /// [`SimpleScheduler`](crate::scheduler::SimpleScheduler) or
+    /// [`DispatchSearch`](crate::scheduler::DispatchSearch) lists its assignments in the order it
+    /// decided them, the pinned ones first. Handed to
+    /// [`with_decision_order`](crate::scheduler::SimpleScheduler::with_decision_order) it says
+    /// what to take next when the times of the plan no longer hold.
+    ///
+    /// One place per task does not replace it: a task's activities are decided among those of
+    /// other tasks, and each has its own. An activity that holds no resource is not decided on
+    /// and is not listed. In a schedule built another way this is the order of `assignments`.
+    pub fn decision_order(&self) -> Vec<&str> {
+        let mut seen = std::collections::HashSet::new();
+        self.assignments
+            .iter()
+            .map(|a| a.activity_id.as_str())
+            .filter(|id| seen.insert(*id))
+            .collect()
+    }
+
     /// Makespan: latest end across all assignments and time-only spans (ms).
     pub fn makespan_ms(&self) -> i64 {
         self.assignments

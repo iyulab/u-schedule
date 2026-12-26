@@ -224,6 +224,50 @@ assert_eq!(found.dispatching_cost, 10_000.0); // in input order, URGENT ends 10 
 assert_eq!(found.cost, 0.0);
 ```
 
+With the crate's `parallel` feature a search places the schedules of a generation on several threads
+(rayon's pool: one per core, or as many as `RAYON_NUM_THREADS` or a pool of your own says). The same
+seed gives the same schedule on any number of threads; under a time limit, more threads see more
+generations.
+
+### Following a plan's order
+
+A plan's clock is wrong as soon as an operation runs long; the order it decided the work in is still
+worth following. `Schedule::decision_order` gives that order, one place per activity, and
+`SimpleScheduler::with_decision_order` decides by it:
+
+```rust
+use u_schedule::models::{Activity, Resource, ResourceRequirement, Task};
+use u_schedule::scheduler::SimpleScheduler;
+use u_schedule::Problem;
+
+let job = |id: &str, ms: i64| {
+    Task::new(id).with_activity(
+        Activity::new(format!("{id}-op"), id, 0)
+            .with_process_time(ms)
+            .with_requirement(ResourceRequirement::new("Machine")),
+    )
+};
+let shop = |a_ms: i64| {
+    Problem::new(vec![job("A", a_ms), job("B", 200), job("C", 300)], vec![Resource::new("M", "Machine")])
+        .expect("valid input")
+};
+// The plan: C before A before B.
+let plan = SimpleScheduler::new().with_decision_order(["C-op", "A-op", "B-op"]).schedule(&shop(100), 0);
+
+// C ran as planned, and A takes four times as long: pin what has started, place the rest in the plan's order.
+let started = plan.assignments.iter().filter(|a| a.start_ms < 300).cloned().collect();
+let rest = SimpleScheduler::new()
+    .with_decision_order(plan.decision_order())
+    .with_fixed_assignments(started)
+    .schedule(&shop(400), 300);
+assert_eq!(rest.assignment_for_activity("A-op").unwrap().start_ms, 300);
+assert_eq!(rest.assignment_for_activity("B-op").unwrap().start_ms, 700);
+```
+
+A wait between two steps (a cure, a cooling) that has begun must not start over at the new start time:
+state it as a lag of the next step (`Activity::with_predecessor_lag`), or, when it is an activity that
+holds no resource, pin it with the rest.
+
 ## Quick Start
 
 ```toml
