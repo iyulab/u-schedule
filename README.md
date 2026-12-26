@@ -187,12 +187,13 @@ It holds one machine per operation and reads no calendars.
 ### Searching the dispatching order
 
 `DispatchSearch` searches the order `SimpleScheduler` takes the tasks in, with a biased random-key
-genetic algorithm (u-metaheur's BRKGA): each activity gets a key, and a chromosome is decoded by
-the scheduler with the keys as its rule — the task whose next activity has the lower key wins each
-decision. Every schedule it considers
-is one the dispatcher builds, so it keeps everything the dispatcher keeps: calendars, several
-requirements at once, usages, companions, transport times, releases. It returns the better of the
-best keyed schedule and the scheduler's own (Hartmann 1998; Gonçalves, Resende & Mendes 2011).
+genetic algorithm (u-metaheur's BRKGA). It starts from the scheduler's own schedule: each task gets
+a key that moves it earlier or later than the scheduler's rules decided on it, and a chromosome is
+decoded by the scheduler deciding by the places so moved. Give the scheduler the best rule you have
+(`with_rule_engine`) — the search goes on from there. Every schedule it considers is one the
+dispatcher builds, so it keeps everything the dispatcher keeps: calendars, several requirements at
+once, usages, companions, transport times, releases. It returns the better of the best keyed
+schedule and the scheduler's own (Hartmann 1998; Gonçalves, Resende & Mendes 2011).
 
 ```rust
 use u_metaheur::brkga::BrkgaConfig;

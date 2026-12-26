@@ -17,9 +17,15 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ### Changed
 
+- `DispatchSearch` starts from the scheduler's own schedule and looks around it: one key per task moves the task earlier
+  or later than the scheduler's rules decided on it, where a key per activity stood for the whole order and the search
+  began from the tasks' priorities, a hundred times the same. On shops of 3,000 operations with shifts and due dates,
+  12 s of the old search left the total tardiness of the rule as it was; the new one lowers it on most of them, by a
+  few percent to all of it. The same seed gives another schedule than before.
 - Placing work on a resource with a calendar no longer goes over every window for every question: the working time is laid
   out once and searched. A dispatch of 3,500 activities on 46 machines with 280 windows each takes a quarter of the time,
-  resumable work and resources of several units included, and gives the same schedule.
+  resumable work and resources of several units included, and gives the same schedule. `DispatchSearch` checks only the
+  schedule it returns, not every one it tries.
 
 ### Added
 

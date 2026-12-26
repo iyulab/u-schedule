@@ -1,13 +1,15 @@
 //! Searching the order dispatching takes the tasks in.
 //!
-//! A biased random-key genetic algorithm gives each activity a key; a
-//! chromosome is decoded by [`SimpleScheduler`] deciding by the keys (the
-//! task whose next activity has the lower key wins each decision, with no rule
-//! to evaluate and no context to build), so every decoded schedule keeps everything the
-//! dispatcher keeps — calendars, several requirements at once, usages,
-//! companions, transport times, releases. The search returns the best of the
-//! keyed schedules and the scheduler's own (its configured rules), so it is
-//! never worse than dispatching alone.
+//! A biased random-key genetic algorithm gives each task a key, which moves
+//! it earlier or later than the scheduler's own schedule (its configured
+//! rules) decided on it; the key in the middle leaves it in place. A
+//! chromosome is decoded by [`SimpleScheduler`] deciding by the places so
+//! moved (no rule to evaluate and no context to build), so every decoded
+//! schedule keeps everything the dispatcher keeps — calendars, several
+//! requirements at once, usages, companions, transport times, releases. The
+//! search starts from the scheduler's own order and orders drawn around it,
+//! and returns the best of what it saw and that schedule: it is never worse
+//! than dispatching alone, and the better the rule, the better its start.
 //!
 //! # Reference
 //! Hartmann (1998), "A competitive genetic algorithm for resource-constrained
@@ -15,6 +17,9 @@
 //! representation decoded by a schedule generation scheme; Gonçalves,
 //! Resende & Mendes (2011), "A biased random-key genetic algorithm with
 //! forward-backward improvement for the RCPSP", *J. Heuristics* 17.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use u_metaheur::brkga::{BrkgaConfig, BrkgaDecoder, BrkgaRunner};
 use u_metaheur::{ConfigError, Deadline, StopReason};
@@ -51,7 +56,7 @@ pub struct DispatchSearch {
 impl DispatchSearch {
     /// A search over `scheduler`'s decisions, with `config`'s population,
     /// generations, seed and time limit (its chromosome length is set from
-    /// the problem: one key per activity).
+    /// the problem: one key per task).
     pub fn new(scheduler: SimpleScheduler, config: BrkgaConfig) -> Self {
         Self {
             scheduler,
@@ -103,13 +108,9 @@ impl DispatchSearch {
                 stop_reason: StopReason::Completed,
             });
         }
-        let decoder = Decoder {
-            search: self,
-            problem,
-            start_time_ms,
-        };
+        let decoder = Decoder::new(self, problem, start_time_ms, &own);
         let mut config = self.config.clone();
-        config.chromosome_length = tasks.iter().map(|t| t.activities.len()).sum();
+        config.chromosome_length = tasks.len();
         config.validate()?;
         // Dispatching alone used up the budget: it is the answer, as good as the search could
         // promise (never worse than it) -- a search that began now would decode at least one
@@ -125,7 +126,9 @@ impl DispatchSearch {
         }
         config.time_limit_ms = deadline.remaining_ms().map(|ms| ms.max(1));
         let found = BrkgaRunner::run(&decoder, &config)?;
-        let keyed = decoder.schedule(&found.best_keys);
+        let keyed = decoder
+            .scheduler(&found.best_keys)
+            .schedule(problem, start_time_ms);
         let keyed_cost = cost(&keyed, tasks, self.tardiness_weight);
         let (schedule, cost) = if keyed_cost < dispatching_cost {
             (keyed, keyed_cost)
@@ -154,62 +157,108 @@ fn cost(schedule: &Schedule, tasks: &[Task], tardiness_weight: f64) -> f64 {
     (1.0 - tardiness_weight) * makespan + tardiness_weight * tardiness as f64
 }
 
+/// The key that leaves a task where the scheduler's own order has it.
+const IN_PLACE: f64 = 0.5;
+
 struct Decoder<'a> {
     search: &'a DispatchSearch,
     problem: &'a Problem,
     start_time_ms: i64,
+    /// Per task and activity: its place in the order the scheduler decided on its own, as a
+    /// share of the whole. An activity it did not decide on (pinned, holding no resource, never
+    /// placeable) has none, and never competes.
+    own_order: Vec<Vec<f64>>,
+    /// How far a key moves its task from its place: the power of the key's distance from the
+    /// middle. It grows with the number of tasks `n`, `2 log2(n)`: half the keys drawn at
+    /// random move a task by less than `1 / n²` of the order, the others farther, up to past
+    /// all of them -- near the rule in a large problem, any order in a small one. Chosen by
+    /// measurement on 4 to 80 tasks.
+    shift_power: f64,
+    /// Whether the scheduler's own order has been handed out as a chromosome.
+    seeded: AtomicBool,
 }
 
-impl Decoder<'_> {
-    fn schedule(&self, keys: &[f64]) -> Schedule {
-        let mut keys = keys.iter().copied();
-        let by_task: Vec<Vec<f64>> = self
-            .problem
+impl<'a> Decoder<'a> {
+    fn new(
+        search: &'a DispatchSearch,
+        problem: &'a Problem,
+        start_time_ms: i64,
+        own: &Schedule,
+    ) -> Self {
+        // The assignments stand in the order they were decided; an activity on several
+        // resources, or in parts, is one decision.
+        let mut place: HashMap<&str, usize> = HashMap::new();
+        for assignment in &own.assignments {
+            let next = place.len();
+            place.entry(&assignment.activity_id).or_insert(next);
+        }
+        let decided = place.len().max(1) as f64;
+        let own_order = problem
             .tasks()
             .iter()
-            .map(|t| keys.by_ref().take(t.activities.len()).collect())
+            .map(|task| {
+                task.activities
+                    .iter()
+                    .map(|a| {
+                        place
+                            .get(a.id.as_str())
+                            .map_or(0.0, |&p| p as f64 / decided)
+                    })
+                    .collect()
+            })
             .collect();
-        self.search
-            .scheduler
-            .clone()
-            .with_decision_keys(by_task)
-            .schedule(self.problem, self.start_time_ms)
+        Self {
+            search,
+            problem,
+            start_time_ms,
+            own_order,
+            shift_power: (2.0 * (problem.tasks().len().max(1) as f64).log2()).max(1.0),
+            seeded: AtomicBool::new(false),
+        }
+    }
+
+    /// The scheduler deciding by `keys`, one per task: every activity of a task is moved from
+    /// its place in the own order by as much, earlier below [`IN_PLACE`] and later above.
+    fn scheduler(&self, keys: &[f64]) -> SimpleScheduler {
+        let by_task = self
+            .own_order
+            .iter()
+            .zip(keys)
+            .map(|(places, key)| {
+                let from_middle = (key - IN_PLACE) / IN_PLACE;
+                let shift = from_middle
+                    .abs()
+                    .powf(self.shift_power)
+                    .copysign(from_middle);
+                places.iter().map(|place| place + shift).collect()
+            })
+            .collect();
+        self.search.scheduler.clone().with_decision_keys(by_task)
     }
 }
 
 impl BrkgaDecoder for Decoder<'_> {
     fn decode(&self, keys: &[f64]) -> f64 {
         cost(
-            &self.schedule(keys),
+            &self
+                .scheduler(keys)
+                .place_all(self.problem, self.start_time_ms),
             self.problem.tasks(),
             self.search.tardiness_weight,
         )
     }
 
-    /// The tasks by priority — the order the scheduler takes them in without
-    /// a rule: every activity of a task keyed by its task's rank.
+    /// The scheduler's own order, once: the rest of the first population is drawn around it.
     fn seed_chromosome<R: rand::Rng>(&self, _rng: &mut R) -> Option<Vec<f64>> {
-        let tasks = self.problem.tasks();
-        let mut order: Vec<usize> = (0..tasks.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(tasks[i].priority));
-        let mut rank = vec![0.0; tasks.len()];
-        for (r, i) in order.into_iter().enumerate() {
-            rank[i] = r as f64 / tasks.len() as f64;
-        }
-        Some(
-            tasks
-                .iter()
-                .zip(rank)
-                .flat_map(|(t, r)| std::iter::repeat_n(r, t.activities.len()))
-                .collect(),
-        )
+        (!self.seeded.swap(true, Ordering::Relaxed)).then(|| vec![IN_PLACE; self.own_order.len()])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{Activity, Resource, ResourceRequirement};
+    use crate::dispatching::{rules, RuleEngine};
+    use crate::models::{Activity, Calendar, Resource, ResourceRequirement};
 
     /// Two tasks on one machine, the later-listed one due early: dispatching
     /// by priority (input order) makes it late; ordering by key need not.
@@ -273,20 +322,10 @@ mod tests {
                 .collect();
             let problem = Problem::new(tasks, resources).expect("valid");
             let search = DispatchSearch::new(SimpleScheduler::new(), config());
-            let decoder = Decoder {
-                search: &search,
-                problem: &problem,
-                start_time_ms: 0,
-            };
-            let keys: Vec<f64> = (0..problem
-                .tasks()
-                .iter()
-                .map(|t| t.activities.len())
-                .sum::<usize>())
-                .map(|_| next(1_000) as f64 / 1_000.0)
-                .collect();
+            let decoder = Decoder::new(&search, &problem, 0, &Schedule::new());
+            let keys: Vec<f64> = (0..n).map(|_| next(1_000) as f64 / 1_000.0).collect();
             let t = std::time::Instant::now();
-            let keyed = decoder.schedule(&keys);
+            let keyed = decoder.scheduler(&keys).place_all(&problem, 0);
             let keyed_s = t.elapsed().as_secs_f64();
             let t = std::time::Instant::now();
             let _cost = cost(&keyed, problem.tasks(), 0.0);
@@ -323,6 +362,121 @@ mod tests {
             .search(&problem(), 0)
             .expect("a valid search");
         assert_eq!(found.cost, found.dispatching_cost);
+    }
+
+    /// A shop with shifts and due dates: `tasks` of 1 to 4 steps on 5 machines of 3 kinds.
+    fn shop(seed: u64, tasks: usize) -> Problem {
+        let mut state = seed;
+        let mut next = move |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % n) as i64
+        };
+        let resources = (0..5)
+            .map(|k| {
+                let shifts = (0..200).fold(Calendar::new(format!("C{k}")), |c, d| {
+                    c.with_window(d * 1_000, d * 1_000 + 500 + 100 * (k % 3))
+                });
+                Resource::new(format!("M{k}"), format!("K{}", k % 3)).with_calendar(shifts)
+            })
+            .collect();
+        let tasks = (0..tasks)
+            .map(|i| {
+                let id = format!("T{i}");
+                let mut task = Task::new(&id)
+                    .with_priority(next(4) as i32)
+                    .with_deadline(500 + next(6_000));
+                for s in 0..=next(4) {
+                    task = task.with_activity(
+                        Activity::new(format!("{id}-{s}"), &id, s as i32)
+                            .with_process_time(50 + next(400))
+                            .with_requirement(ResourceRequirement::new(format!("K{}", next(3)))),
+                    );
+                }
+                task
+            })
+            .collect();
+        Problem::new(tasks, resources).expect("a valid problem")
+    }
+
+    /// The first chromosome is the scheduler's own schedule, whatever its rule; the ones after
+    /// it are left to be drawn.
+    #[test]
+    fn the_search_starts_from_the_rules_own_schedule() {
+        let engines = [
+            RuleEngine::new().with_rule(rules::Edd),
+            RuleEngine::new().with_rule(rules::Spt),
+            RuleEngine::new()
+                .with_rule(rules::Mwkr)
+                .with_tie_breaker(rules::Edd),
+        ];
+        for (seed, engine) in (1..=30).flat_map(|s| engines.iter().map(move |e| (s, e))) {
+            let problem = shop(seed, 14);
+            let scheduler = SimpleScheduler::new().with_rule_engine(engine.clone());
+            let own = scheduler.schedule(&problem, 0);
+            let search = DispatchSearch::new(scheduler, config());
+            let decoder = Decoder::new(&search, &problem, 0, &own);
+            let mut rng = rand::rng();
+            let first = decoder
+                .seed_chromosome(&mut rng)
+                .expect("the own order comes first");
+            let again = decoder.scheduler(&first).schedule(&problem, 0);
+            assert_eq!(
+                format!("{:?}", again.assignments),
+                format!("{:?}", own.assignments)
+            );
+            assert!(decoder.seed_chromosome(&mut rng).is_none());
+        }
+    }
+
+    /// The keys reach every order of the tasks: on one machine the least total tardiness of
+    /// all of them is found, from a rule that does not give it.
+    #[test]
+    fn the_search_reaches_the_best_of_all_orders() {
+        let (ms, due) = (
+            [700, 300, 500, 200, 600, 400],
+            [900, 2_700, 800, 300, 2_000, 1_200],
+        );
+        let tasks = (0..6)
+            .map(|i| {
+                let id = format!("T{i}");
+                Task::new(&id).with_deadline(due[i]).with_activity(
+                    Activity::new(format!("A{i}"), &id, 0)
+                        .with_process_time(ms[i])
+                        .with_requirement(ResourceRequirement::new("Machine")),
+                )
+            })
+            .collect();
+        let problem = Problem::new(tasks, vec![Resource::new("M", "Machine")]).expect("valid");
+        fn best(left: &mut Vec<usize>, at: i64, ms: &[i64], due: &[i64]) -> i64 {
+            if left.is_empty() {
+                return 0;
+            }
+            (0..left.len())
+                .map(|k| {
+                    let i = left.remove(k);
+                    let end = at + ms[i];
+                    let late = (end - due[i]).max(0) + best(left, end, ms, due);
+                    left.insert(k, i);
+                    late
+                })
+                .min()
+                .expect("one is left")
+        }
+        let least = best(&mut (0..6).collect(), 0, &ms, &due) as f64;
+        let found = DispatchSearch::new(
+            SimpleScheduler::new(),
+            config()
+                .with_max_generations(200)
+                .with_population_size(50)
+                .with_stagnation_limit(0),
+        )
+        .with_tardiness_weight(1.0)
+        .search(&problem, 0)
+        .expect("a valid search");
+        assert!(found.dispatching_cost > least);
+        assert_eq!(found.cost, least);
     }
 
     #[test]
