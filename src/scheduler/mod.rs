@@ -25,6 +25,6 @@ pub mod timeline;
 
 pub use feasibility::{annotate_schedule, check_schedule, FeasibilityInput};
 pub use kpi::ScheduleKpi;
-pub use search::{DispatchSearch, DispatchSearchResult};
+pub use search::{DispatchSearch, DispatchSearchResult, ScenarioSearchResult};
 pub use simple::{ScheduleRequest, SimpleScheduler};
 pub use timeline::ResourceTimeline;

@@ -264,6 +264,13 @@ assert_eq!(rest.assignment_for_activity("A-op").unwrap().start_ms, 300);
 assert_eq!(rest.assignment_for_activity("B-op").unwrap().start_ms, 700);
 ```
 
+When the times are known to vary, search for an order that holds up rather than for the best plan of
+one set of times: `DispatchSearch::search_across(&problem, &scenarios, start)` takes the same work with
+other times — drawn by you, from how long the work has taken — and returns the `order` with the lowest
+mean cost over them, next to what your rules cost there when they decide afresh each time
+(`dispatching_cost`). A fixed order can be the worse of the two; compare them before following it. Each
+order tried costs one dispatch per scenario, so the `parallel` feature matters most here.
+
 A wait between two steps (a cure, a cooling) that has begun must not start over at the new start time:
 state it as a lag of the next step (`Activity::with_predecessor_lag`), or, when it is an activity that
 holds no resource, pin it with the rest.

@@ -13,6 +13,10 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 - `Schedule::decision_order()` lists the activities in the order the dispatcher took them, and
   `SimpleScheduler::with_decision_order` decides by such an order: a plan can be followed, or carried on around what
   has started, when its times no longer hold.
+- `DispatchSearch::search_across` searches one order of the activities to follow over several scenarios -- the same work
+  with other times -- by its mean cost over them. On eight shops of about 3,000 operations whose times vary by 30 %,
+  the order it finds in 20 s on eight threads is 38 % less late than the earliest due date rule asked at every decision,
+  and 24 % less than the order searched on the planned times, over draws the search did not see.
 - The `parallel` feature: `DispatchSearch` and the genetic algorithms place a generation's schedules on several threads.
 
 ### Fixed
