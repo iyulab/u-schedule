@@ -40,6 +40,12 @@ struct WeightedRule {
 /// The relative gap under which two scores are tied ([`RuleEngine`]'s default).
 pub(crate) const DEFAULT_EPSILON: f64 = 1e-9;
 
+/// Whether score `a` comes before `b`: lower by more than `epsilon` of the larger magnitude. An
+/// infinite score ties only with itself -- `f64::INFINITY` is after every finite one.
+pub(crate) fn comes_before(a: f64, b: f64, epsilon: f64) -> bool {
+    a < b && (a.is_infinite() || b.is_infinite() || b - a > epsilon * a.abs().max(b.abs()))
+}
+
 /// A composable rule engine for task prioritization.
 ///
 /// Supports sequential multi-layer evaluation (primary rule → tie-breaker)
@@ -179,10 +185,11 @@ impl RuleEngine {
                         self.compare_sequential(&tasks[i], &tasks[b], context)
                             == std::cmp::Ordering::Less
                     }
-                    EvaluationMode::Weighted => {
-                        self.weighted_score(&tasks[i], context)
-                            < b_score - self.epsilon * b_score.abs()
-                    }
+                    EvaluationMode::Weighted => comes_before(
+                        self.weighted_score(&tasks[i], context),
+                        b_score,
+                        self.epsilon,
+                    ),
                 },
             };
             if better {
@@ -214,10 +221,11 @@ impl RuleEngine {
             let score_a = wr.rule.evaluate(a, context);
             let score_b = wr.rule.evaluate(b, context);
 
-            if (score_a - score_b).abs() > self.epsilon * score_a.abs().max(score_b.abs()) {
-                return score_a
-                    .partial_cmp(&score_b)
-                    .unwrap_or(std::cmp::Ordering::Equal);
+            if comes_before(score_a, score_b, self.epsilon) {
+                return std::cmp::Ordering::Less;
+            }
+            if comes_before(score_b, score_a, self.epsilon) {
+                return std::cmp::Ordering::Greater;
             }
         }
 
@@ -282,6 +290,37 @@ mod tests {
         fn with_deadline_opt(mut self, deadline: Option<i64>) -> Self {
             self.deadline = deadline;
             self
+        }
+    }
+
+    /// An infinite score is after every finite one, in either mode, wherever the task stands.
+    #[test]
+    fn an_infinite_score_comes_last() {
+        #[derive(Debug)]
+        struct ByWeight;
+        impl DispatchingRule for ByWeight {
+            fn name(&self) -> &'static str {
+                "BY_WEIGHT"
+            }
+            fn evaluate(&self, task: &Task, _: &SchedulingContext) -> f64 {
+                if task.weight < 0.5 {
+                    f64::INFINITY
+                } else {
+                    task.weight
+                }
+            }
+        }
+        let tasks: Vec<Task> = [0.0, 7.0, 0.0, 3.0]
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| Task::new(format!("T{i}")).with_weight(w))
+            .collect();
+        let context = SchedulingContext::at_time(0);
+        for mode in [EvaluationMode::Sequential, EvaluationMode::Weighted] {
+            let engine = RuleEngine::new().with_rule(ByWeight).with_mode(mode);
+            assert_eq!(engine.best_of(&tasks, &[0, 1, 2, 3], &context), Some(3));
+            assert_eq!(engine.best_of(&tasks, &[2, 1, 0], &context), Some(1));
+            assert_eq!(engine.best_of(&tasks, &[2, 0], &context), Some(2));
         }
     }
 
