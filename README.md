@@ -227,7 +227,7 @@ assert_eq!(found.cost, 0.0);
 
 ```toml
 [dependencies]
-u-schedule = "0.39"
+u-schedule = "0.40"
 ```
 
 ```rust

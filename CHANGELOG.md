@@ -8,6 +8,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-26
+
 ### Documentation
 
 - The README's job-shop table says what it was measured with -- version, date, machine, source of the instances -- and is
