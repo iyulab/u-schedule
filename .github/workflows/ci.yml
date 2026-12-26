@@ -106,6 +106,8 @@ jobs:
       # deliberately excludes doc-tests, so they need their own invocation.
       # Without this step the examples in the public docs go unverified.
       - run: cargo test --doc
+      # Compiled out of the default build: a generation placed on several threads.
+      - run: cargo test --features parallel --lib search
 
   docs:
     name: Documentation

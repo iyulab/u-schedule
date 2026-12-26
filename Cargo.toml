@@ -26,6 +26,11 @@ categories = ["algorithms"]
 crate-type = ["cdylib", "rlib"]
 
 [features]
+# Places the schedules a search tries on several threads: the BRKGA of
+# `DispatchSearch` and the GA of u-metaheur decode a generation in parallel.
+# The result does not depend on the number of threads, unless a time limit ends
+# the search.
+parallel = ["u-metaheur/parallel"]
 wasm = ["dep:wasm-bindgen", "dep:serde-wasm-bindgen", "dep:serde_json", "dep:js-sys", "dep:tsify", "dep:serde_path_to_error"]
 
 [dependencies]
