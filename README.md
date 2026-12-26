@@ -187,10 +187,11 @@ It holds one machine per operation and reads no calendars.
 ### Searching the dispatching order
 
 `DispatchSearch` searches the order `SimpleScheduler` takes the tasks in, with a biased random-key
-genetic algorithm (u-metaheur's BRKGA). It starts from the scheduler's own schedule: each task gets
-a key that moves it earlier or later than the scheduler's rules decided on it, and a chromosome is
-decoded by the scheduler deciding by the places so moved. Give the scheduler the best rule you have
-(`with_rule_engine`) — the search goes on from there. Every schedule it considers is one the
+genetic algorithm (u-metaheur's BRKGA). Each task gets a key that moves it earlier or later in a
+base order, and the search chooses the base as well: the order the scheduler's own rules decided in,
+or the slack of each activity — the deadline less a multiple of the work the task has left. It starts
+from the scheduler's own schedule and from slack orders of several multiples, and a chromosome is
+decoded by the scheduler deciding by the places so moved. Every schedule it considers is one the
 dispatcher builds, so it keeps everything the dispatcher keeps: calendars, several requirements at
 once, usages, companions, transport times, releases. It returns the better of the best keyed
 schedule and the scheduler's own (Hartmann 1998; Gonçalves, Resende & Mendes 2011).
@@ -719,8 +720,9 @@ Every rule `run_schedule` takes, once each (`"SRO"` is accepted as another spell
 #### `search_schedule(input, search?) -> SearchOutput`
 
 Searches the order `run_schedule` dispatches in. A biased random-key genetic
-algorithm gives each operation a key, and each set of keys is decoded by the same
-dispatcher with the keys deciding (the job whose next operation has the lower key first) — so every schedule it
+algorithm gives each job a key that moves it in a base order (the one `config.rule`
+decides in, or the jobs' slack), and each set of keys is decoded by the same
+dispatcher with the places so moved deciding — so every schedule it
 considers is one `run_schedule` could build, and the answer is the better of
 the best keyed schedule and `config.rule`'s own: never worse than `run_schedule`
 on the same input ([Searching the dispatching order](#searching-the-dispatching-order)).

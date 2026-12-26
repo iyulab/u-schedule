@@ -8,6 +8,14 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Changed
+
+- `DispatchSearch` also moves tasks around their slack -- the deadline less a multiple of the work left, the multiple
+  searched too -- and not only around the order the scheduler's rules decided in, where moving one task changed little.
+  On 15 shops of about 3,000 operations with shifts and due dates, from the earliest due date rule and 12 s each, the
+  total tardiness is 19 % below the search of 0.40.0 on average and on none above it; on five searched for makespan it
+  is 2.5 % shorter. The same seed gives another schedule than before.
+
 ## [0.40.0] - 2026-12-26
 
 ### Documentation
