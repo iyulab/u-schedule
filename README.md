@@ -196,6 +196,11 @@ dispatcher builds, so it keeps everything the dispatcher keeps: calendars, sever
 once, usages, companions, transport times, releases. It returns the better of the best keyed
 schedule and the scheduler's own (Hartmann 1998; Gonçalves, Resende & Mendes 2011).
 
+After 20 generations without a better schedule the population starts over: the best is kept and the
+rest drawn anew (`with_restart_after`, 0 for never). A search given minutes rather than seconds gains
+by it, provided `stagnation_limit` does not end it first -- 0 leaves the end to the generations or the
+time limit.
+
 ```rust
 use u_metaheur::brkga::BrkgaConfig;
 use u_schedule::models::{Activity, Resource, ResourceRequirement, Task};

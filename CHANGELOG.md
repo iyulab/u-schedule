@@ -22,6 +22,11 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ### Changed
 
+- `DispatchSearch` draws its population anew, keeping the best, after 20 generations without a better schedule;
+  `with_restart_after` sets how many, or 0 for never. At 300 generations of 100, on 12 shops of 20 to 40 jobs on shifts
+  with due dates, the total tardiness is 20 % lower on average and higher on none by more than 1 %; on six searched for
+  makespan it is 2.8 % shorter, longer on none. A `stagnation_limit` of 20 or less still ends the search first. The same
+  seed gives another schedule than before.
 - A resource of capacity above one looks for a start among the bookings that overlap it, not among all it has: on the
   same shop with 10,000 operations and operators of capacity two, dispatching takes 1.8 s instead of 2.7 s.
 

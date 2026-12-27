@@ -81,19 +81,34 @@ pub struct DispatchSearch {
     scheduler: SimpleScheduler,
     config: BrkgaConfig,
     tardiness_weight: f64,
+    restart_after: usize,
 }
+
+/// The generations without a better schedule after which a [`DispatchSearch`] starts over,
+/// unless told otherwise.
+const RESTART_AFTER: usize = 20;
 
 impl DispatchSearch {
     /// A search over `scheduler`'s decisions, with `config`'s population,
     /// generations, seed and time limit (its chromosome length is set from
     /// the problem: one key per task, and two that choose the order they
-    /// move).
+    /// move; when it starts over, from
+    /// [`with_restart_after`](Self::with_restart_after)).
     pub fn new(scheduler: SimpleScheduler, config: BrkgaConfig) -> Self {
         Self {
             scheduler,
             config,
             tardiness_weight: 0.0,
+            restart_after: RESTART_AFTER,
         }
+    }
+
+    /// Starts over after `generations` without a better schedule: the best is kept and the
+    /// rest of the population drawn anew (0: never). 20 unless set. A `stagnation_limit` of
+    /// the configuration no larger than this ends the search first.
+    pub fn with_restart_after(mut self, generations: usize) -> Self {
+        self.restart_after = generations;
+        self
     }
 
     /// Weighs total tardiness against makespan in the cost: 0 = makespan
@@ -133,6 +148,7 @@ impl DispatchSearch {
         let decoder = Decoder::new(self, problems, start_time_ms, &own, tasks);
         let mut config = self.config.clone();
         config.chromosome_length = decoder.key_count();
+        config.restart_after = self.restart_after;
         config.validate()?;
         // Dispatching alone used up the budget: it is the answer, as good as the search could
         // promise (never worse than it) -- a search that began now would decode at least one
@@ -208,6 +224,7 @@ impl DispatchSearch {
         let own_keys = decoder.in_place(OWN_ORDER, 0.0);
         let mut config = self.config.clone();
         config.chromosome_length = decoder.key_count();
+        config.restart_after = self.restart_after;
         config.validate()?;
         let (keys, generations, stop_reason) = if problem.tasks().len() < 2 {
             (own_keys.clone(), 0, StopReason::Completed)
@@ -637,6 +654,99 @@ mod tests {
             })
             .collect();
         Problem::new(tasks, resources).expect("a valid problem")
+    }
+
+    /// A shop on two shifts a day with due dates: `jobs` of 10 to 20 steps, each on one or two of
+    /// 12 machines.
+    fn factory(seed: u64, jobs: usize) -> Problem {
+        const HOUR: i64 = 60;
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % n) as i64
+        };
+        let resources = (0..12)
+            .map(|k| {
+                let long = if k % 3 == 0 { 21 } else { 12 };
+                let shifts = (0..400)
+                    .filter(|day| day % 7 < 5)
+                    .fold(Calendar::new(format!("C{k}")), |c, day| {
+                        c.with_window((day * 24 + 9) * HOUR, (day * 24 + 9 + long) * HOUR)
+                    });
+                Resource::new(format!("M{k}"), "Machine").with_calendar(shifts)
+            })
+            .collect();
+        let tasks = (0..jobs)
+            .map(|i| {
+                let id = format!("T{i}");
+                let steps = 10 + next(11);
+                let mut task = Task::new(&id)
+                    .with_deadline((steps * (4 + next(8)) + jobs as i64 * next(8)) * HOUR);
+                for s in 0..steps {
+                    let machines = (0..1 + next(2)).map(|_| format!("M{}", next(12))).collect();
+                    task = task.with_activity(
+                        Activity::new(format!("{id}-{s}"), &id, s as i32)
+                            .with_process_time(20 + next(280))
+                            .with_requirement(
+                                ResourceRequirement::new("Machine").with_candidates(machines),
+                            ),
+                    );
+                }
+                task
+            })
+            .collect();
+        Problem::new(tasks, resources).expect("a valid problem")
+    }
+
+    /// What starting over gains at the same number of generations. A measurement:
+    /// `cargo test --release --features parallel --lib starting_over_at_scale -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement: run it in release"]
+    fn starting_over_at_scale() {
+        let ruled =
+            SimpleScheduler::new().with_rule_engine(RuleEngine::new().with_rule(rules::Edd));
+        let run = |problem: &Problem, weight: f64, seed: u64, restart_after: usize| {
+            let config = BrkgaConfig::new(1)
+                .with_population_size(100)
+                .with_max_generations(300)
+                .with_stagnation_limit(0)
+                .with_seed(seed);
+            DispatchSearch::new(ruled.clone(), config)
+                .with_tardiness_weight(weight)
+                .with_restart_after(restart_after)
+                .search(problem, 0)
+                .expect("a valid search")
+        };
+        for (weight, problems) in [(1.0, 12u64), (0.0, 6)] {
+            let mut ratios = Vec::new();
+            for k in 0..problems {
+                let jobs = [20, 30, 40][k as usize % 3];
+                let problem = factory(100 + k, jobs);
+                let started = std::time::Instant::now();
+                let mean = |restart_after| {
+                    [1, 2]
+                        .map(|seed| run(&problem, weight, seed, restart_after).cost)
+                        .iter()
+                        .sum::<f64>()
+                        / 2.0
+                };
+                let (without, with) = (mean(0), mean(RESTART_AFTER));
+                let rule = cost(&ruled.schedule(&problem, 0), problem.tasks(), weight);
+                let ratio = if without > 0.0 { with / without } else { 1.0 };
+                ratios.push(ratio);
+                eprintln!(
+                    "w={weight} #{k} jobs={jobs} rule {rule:>9.0} without {without:>9.0} with {with:>9.0} ratio {ratio:.3}  {:.0} s",
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            eprintln!(
+                "w={weight} mean ratio {:.4}, worse by over 1 %: {}",
+                ratios.iter().sum::<f64>() / ratios.len() as f64,
+                ratios.iter().filter(|&&r| r > 1.01).count()
+            );
+        }
     }
 
     /// The first chromosome is the scheduler's own schedule, whatever its rule; the ones after
