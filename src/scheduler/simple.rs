@@ -287,23 +287,13 @@ impl SimpleScheduler {
     /// reported as [`ViolationType::RequirementUnfilled`] — the scheduler
     /// does not fill them in.
     ///
-    /// Pins are **opaque reservations**: their setup is assumed baked into
-    /// the given interval, so they do not participate in
-    /// `TransitionMatrix` changeover accounting.
+    /// # Setup
     ///
-    /// # Known limitation: setup underestimation right after a pin
-    ///
-    /// A pinned activity never updates `last_category` (that update only
-    /// happens for SGS-placed activities on a resource with a matrix — see
-    /// `schedule()`). So the **next SGS-placed activity on the same
-    /// resource** computes its changeover against whatever category was
-    /// current *before* the pin, not against the pin's own task category.
-    /// If the pin's task differs from that pre-pin category, the following
-    /// activity's setup is **understated** (it should reflect a changeover
-    /// *from* the pin, but doesn't). This is a deliberate, documented gap —
-    /// not a bug to work around here. Changeover-aware pin accounting
-    /// (treating a pin as a `last_category` update) is a known limitation;
-    /// see the solver enforcement matrix footnote in `crate` docs.
+    /// A pin's own setup is part of the interval it is given. What it leaves
+    /// behind is read: the next activity placed on the resource after a pin
+    /// of one of the problem's activities changes over from the category of
+    /// that activity's task. A pin of anything else is an interval only, and
+    /// leaves the resource set up as it was.
     ///
     /// [`ViolationType::RequirementUnfilled`]: crate::models::ViolationType::RequirementUnfilled
     pub fn with_fixed_assignments(mut self, fixed: Vec<Assignment>) -> Self {
@@ -358,7 +348,7 @@ impl SimpleScheduler {
             .iter()
             .map(|r| (r.id.clone(), ResourceTimeline::new(r)))
             .collect();
-        let mut last_category: HashMap<String, String> = HashMap::new();
+        let mut last_run = LastRun::default();
         // The working time of each activity with a calendar of its own, as a
         // timeline nothing books.
         let own: HashMap<&str, ResourceTimeline> = tasks
@@ -394,6 +384,7 @@ impl SimpleScheduler {
             }
             schedule.add_assignment(pin.clone());
         }
+        last_run.pin(&self.fixed, tasks, resources, &self.transition_matrices);
 
         let by_priority = RuleEngine::new().with_rule(rules::Priority);
 
@@ -617,7 +608,7 @@ impl SimpleScheduler {
                         task,
                         &timelines,
                         own.get(activity.id.as_str()),
-                        &last_category,
+                        &last_run,
                         resources,
                         ready[i],
                         &came_from[i],
@@ -705,7 +696,7 @@ impl SimpleScheduler {
                             task,
                             &timelines,
                             own.get(activity.id.as_str()),
-                            &last_category,
+                            &last_run,
                             resources,
                             ready[i],
                             &came_from[i],
@@ -748,7 +739,7 @@ impl SimpleScheduler {
                     assignment.part = part;
                     schedule.add_assignment(assignment);
                     if !companion && self.transition_matrices.has_matrix(resource_id) {
-                        last_category.insert(resource_id.clone(), task.category.clone());
+                        last_run.ran(resource_id, piece.start_ms, &task.category);
                     }
                 }
             }
@@ -830,7 +821,7 @@ impl SimpleScheduler {
         task: &Task,
         timelines: &HashMap<String, ResourceTimeline>,
         own: Option<&ResourceTimeline>,
-        last_category: &HashMap<String, String>,
+        last_run: &LastRun,
         resources: &[Resource],
         ready: i64,
         came_from: &[String],
@@ -838,14 +829,7 @@ impl SimpleScheduler {
     ) -> Option<Placement> {
         let place = |ready: i64| {
             self.place_pieces(
-                activity,
-                task,
-                timelines,
-                own,
-                last_category,
-                resources,
-                ready,
-                came_from,
+                activity, task, timelines, own, last_run, resources, ready, came_from,
             )
         };
         let placement = place(ready)?;
@@ -903,20 +887,13 @@ impl SimpleScheduler {
         task: &Task,
         timelines: &HashMap<String, ResourceTimeline>,
         own: Option<&ResourceTimeline>,
-        last_category: &HashMap<String, String>,
+        last_run: &LastRun,
         resources: &[Resource],
         ready: i64,
         came_from: &[String],
     ) -> Option<Placement> {
         let whole = self.place_activity(
-            activity,
-            task,
-            timelines,
-            own,
-            last_category,
-            resources,
-            ready,
-            came_from,
+            activity, task, timelines, own, last_run, resources, ready, came_from,
         );
         let work = activity.duration.process_ms;
         let Some(split) = activity.split.filter(|s| s.max_parts > 1 && work > 1) else {
@@ -932,15 +909,7 @@ impl SimpleScheduler {
             let equal: Vec<i64> = (0..k).map(|i| work / k + i64::from(i < work % k)).collect();
             let place = |works: &[i64]| {
                 self.place_parts(
-                    activity,
-                    task,
-                    timelines,
-                    own,
-                    last_category,
-                    resources,
-                    ready,
-                    came_from,
-                    works,
+                    activity, task, timelines, own, last_run, resources, ready, came_from, works,
                 )
             };
             let Some(even) = place(&equal) else {
@@ -967,14 +936,14 @@ impl SimpleScheduler {
         task: &Task,
         timelines: &HashMap<String, ResourceTimeline>,
         own: Option<&ResourceTimeline>,
-        last_category: &HashMap<String, String>,
+        last_run: &LastRun,
         resources: &[Resource],
         ready: i64,
         came_from: &[String],
         works: &[i64],
     ) -> Option<Placement> {
         let mut timelines = timelines.clone();
-        let mut last_category = last_category.clone();
+        let mut last_run = last_run.clone();
         let mut parts: Vec<(Part, Placement)> = Vec::with_capacity(works.len());
         for (index, &work_ms) in works.iter().enumerate() {
             let part = Part {
@@ -983,14 +952,7 @@ impl SimpleScheduler {
             };
             let piece = activity.part(part);
             let at = self.place_activity(
-                &piece,
-                task,
-                &timelines,
-                own,
-                &last_category,
-                resources,
-                ready,
-                came_from,
+                &piece, task, &timelines, own, &last_run, resources, ready, came_from,
             )?;
             for (rid, _, usage) in &at.selections {
                 timelines
@@ -998,7 +960,7 @@ impl SimpleScheduler {
                     .expect("selection references known resource")
                     .book(at.start_ms, at.end_ms, *usage);
                 if !at.companions.contains(rid) && self.transition_matrices.has_matrix(rid) {
-                    last_category.insert(rid.clone(), task.category.clone());
+                    last_run.ran(rid, at.start_ms, &task.category);
                 }
             }
             parts.push((part, at));
@@ -1032,7 +994,7 @@ impl SimpleScheduler {
         task: &Task,
         timelines: &HashMap<String, ResourceTimeline>,
         own: Option<&ResourceTimeline>,
-        last_category: &HashMap<String, String>,
+        last_run: &LastRun,
         resources: &[Resource],
         ready: i64,
         came_from: &[String],
@@ -1049,16 +1011,16 @@ impl SimpleScheduler {
                 ready
             }
         };
-        // The setup a resource charges for this activity, given the activity's
-        // own setup on the resources it runs on.
+        // The setup a resource charges for this activity when it starts there at
+        // `t`, given the activity's own setup on the resources it runs on.
         let any_matrix = !self.transition_matrices.is_empty();
-        let setup_for = |resource_id: &str, own_setup_ms: i64| -> i64 {
+        let setup_for = |resource_id: &str, t: i64, own_setup_ms: i64| -> i64 {
             if !any_matrix {
                 return own_setup_ms;
             }
             self.transition_matrices.setup_ms(
                 resource_id,
-                last_category.get(resource_id).map(String::as_str),
+                last_run.before(resource_id, t),
                 &task.category,
                 own_setup_ms,
             )
@@ -1081,8 +1043,7 @@ impl SimpleScheduler {
                 fits.extend(req.eligible(resources).filter_map(|r| {
                     let rid = r.id.as_str();
                     let d = activity.duration_on([rid]);
-                    let span = setup_for(rid, d.setup_ms) + d.process_ms + d.teardown_ms;
-                    let from = t.max(arrival(rid));
+                    let mut from = t.max(arrival(rid));
                     // What an earlier requirement of this activity already takes of the
                     // resource counts: two requirements overload a resource of capacity
                     // one, which then fills only one of them.
@@ -1092,8 +1053,17 @@ impl SimpleScheduler {
                             .filter(|(taken, _)| *taken == rid)
                             .map(|&(_, units)| units)
                             .sum::<i32>();
-                    let fit =
-                        earliest_start_on(r, usage, from, span, activity.resumable, timelines)?;
+                    // The setup holds until the next pin there starts: from then on
+                    // the resource is set up for the pin's work.
+                    let fit = loop {
+                        let span = setup_for(rid, from, d.setup_ms) + d.process_ms + d.teardown_ms;
+                        let fit =
+                            earliest_start_on(r, usage, from, span, activity.resumable, timelines);
+                        match (fit, last_run.next_pin(rid, from)) {
+                            (fit, Some(pin)) if fit.is_none_or(|fit| fit >= pin) => from = pin,
+                            (fit, _) => break fit?,
+                        }
+                    };
                     Some((fit, d.process_ms, rid))
                 }));
                 // 동시각이면 짧은 처리, 그다음 자원 선언 순서 (stable sort)
@@ -1114,16 +1084,20 @@ impl SimpleScheduler {
 
         // Phase 2: the time on the chosen resources together, with a common
         // span D (the largest setup), re-checked on every resource.
-        let d = activity.duration_on(selections.iter().map(|&(rid, _)| rid));
-        let selections: Vec<(String, i64, i32)> = selections
+        let time = activity.duration_on(selections.iter().map(|&(rid, _)| rid));
+        let mut selections: Vec<(String, i64, i32)> = selections
             .into_iter()
-            .map(|(rid, usage)| {
-                let setup = setup_for(rid, d.setup_ms);
-                (rid.to_string(), setup, usage)
-            })
+            .map(|(rid, usage)| (rid.to_string(), 0, usage))
             .collect();
-        let max_setup = selections.iter().map(|&(_, s, _)| s).max().unwrap_or(0);
-        let d = max_setup + d.process_ms + d.teardown_ms;
+        let runs_on = selections.len();
+        // The setups when it starts at `t`, and the span they make.
+        let set_up = |selections: &mut Vec<(String, i64, i32)>, t: i64| -> i64 {
+            for (rid, setup, _) in &mut selections[..runs_on] {
+                *setup = setup_for(rid, t, time.setup_ms);
+            }
+            let setups = selections.iter().map(|&(_, setup, _)| setup);
+            setups.max().unwrap_or(0) + time.process_ms + time.teardown_ms
+        };
         // The resources chosen hold their companions for the same span; a
         // companion has no setup of its own and does not change the time.
         let mut companions: Vec<String> = Vec::new();
@@ -1136,23 +1110,45 @@ impl SimpleScheduler {
                 companions.push(c.clone());
             }
         }
-        let mut selections = selections;
         selections.extend(companions.iter().map(|c| (c.clone(), 0, 1)));
+        // Until when those setups hold.
+        let next_pin = |selections: &[(String, i64, i32)], t: i64| {
+            let pins = selections[..runs_on]
+                .iter()
+                .filter_map(|(rid, _, _)| last_run.next_pin(rid, t));
+            pins.min()
+        };
         if activity.resumable {
-            return Self::place_resumable(timelines, own, selections, companions, t, d);
+            loop {
+                let d = set_up(&mut selections, t);
+                let pin = next_pin(&selections, t);
+                let (at, with) = (selections.clone(), companions.clone());
+                let placed = Self::place_resumable(timelines, own, at, with, t, d);
+                match pin {
+                    Some(pin) if placed.as_ref().is_none_or(|p| p.start_ms >= pin) => t = pin,
+                    _ => return placed,
+                }
+            }
         }
         for _ in 0..MAX_FIXED_POINT_ITERS {
-            let mut t_next = t;
-            for (rid, _, _) in &selections {
-                let tl = timelines.get(rid).expect("selected resource has timeline");
-                // None: 캘린더가 D를 영원히 못 담음
-                let fit = tl.earliest_fit(t, d, taken_of(&selections, rid))?;
-                t_next = t_next.max(fit);
-            }
-            // Within the activity's own working time.
-            if let Some(own) = own {
-                t_next = t_next.max(own.earliest_fit(t, d, 1)?);
-            }
+            let d = set_up(&mut selections, t);
+            // None: 캘린더가 D를 영원히 못 담음
+            let fits = || -> Option<i64> {
+                let mut fits = t;
+                for (rid, _, _) in &selections {
+                    let tl = timelines.get(rid).expect("selected resource has timeline");
+                    fits = fits.max(tl.earliest_fit(t, d, taken_of(&selections, rid))?);
+                }
+                // Within the activity's own working time.
+                if let Some(own) = own {
+                    fits = fits.max(own.earliest_fit(t, d, 1)?);
+                }
+                Some(fits)
+            };
+            let t_next = match (fits(), next_pin(&selections, t)) {
+                (fits, Some(pin)) if fits.is_none_or(|fits| fits >= pin) => pin,
+                (fits, _) => fits?,
+            };
             if t_next == t {
                 return Some(Placement {
                     start_ms: t,
@@ -1455,6 +1451,76 @@ impl ResourceSet {
     /// Whether the two sets share a resource.
     fn meets(&self, other: &Self) -> bool {
         self.0.iter().zip(&other.0).any(|(a, b)| a & b != 0)
+    }
+}
+
+/// What each resource with a transition matrix was last set up for.
+#[derive(Clone, Default)]
+struct LastRun {
+    /// The activity placed there last: its start and its task's category.
+    placed: HashMap<String, (i64, String)>,
+    /// The pinned activities there, by start.
+    pinned: HashMap<String, Vec<(i64, String)>>,
+}
+
+impl LastRun {
+    /// Reads the pins of the problem's activities. A pin held only as the
+    /// companion of another resource of its activity is not run there.
+    fn pin(
+        &mut self,
+        pins: &[Assignment],
+        tasks: &[Task],
+        resources: &[Resource],
+        matrices: &TransitionMatrixCollection,
+    ) {
+        for pin in pins {
+            let rid = &pin.resource_id;
+            if !matrices.has_matrix(rid) {
+                continue;
+            }
+            let of_pin = |t: &&Task| t.activities.iter().any(|a| a.id == pin.activity_id);
+            let Some(task) = tasks.iter().find(of_pin) else {
+                continue;
+            };
+            let companion = pins.iter().any(|p| {
+                p.activity_id == pin.activity_id
+                    && companions_of(&p.resource_id, resources).contains(rid)
+            });
+            if !companion {
+                let there = self.pinned.entry(rid.clone()).or_default();
+                there.push((pin.start_ms, task.category.clone()));
+            }
+        }
+        for there in self.pinned.values_mut() {
+            there.sort_by_key(|&(start, _)| start);
+        }
+    }
+
+    /// An activity of `category` was placed on `resource_id` at `start_ms`.
+    fn ran(&mut self, resource_id: &str, start_ms: i64, category: &str) {
+        self.placed
+            .insert(resource_id.to_string(), (start_ms, category.to_string()));
+    }
+
+    /// What `resource_id` is set up for at `t`: the work placed there last, or
+    /// the last pin to have started by then if that started later.
+    fn before(&self, resource_id: &str, t: i64) -> Option<&str> {
+        let placed = self.placed.get(resource_id);
+        let pinned = self.pinned.get(resource_id).and_then(|there| {
+            let started = there.partition_point(|&(start, _)| start <= t);
+            there[..started].last()
+        });
+        match (placed, pinned) {
+            (Some(placed), Some(pinned)) if pinned.0 < placed.0 => Some(&placed.1),
+            (placed, pinned) => pinned.or(placed).map(|(_, category)| category.as_str()),
+        }
+    }
+
+    /// When the next pin on `resource_id` after `t` starts.
+    fn next_pin(&self, resource_id: &str, t: i64) -> Option<i64> {
+        let there = self.pinned.get(resource_id)?;
+        let started = there.partition_point(|&(start, _)| start <= t);
+        there.get(started).map(|&(start, _)| start)
     }
 }
 
@@ -2596,6 +2662,48 @@ mod tests {
             .schedule(&valid(&tasks, &resources), 0);
         let order: Vec<&str> = s.assignments.iter().map(|a| a.task_id.as_str()).collect();
         assert_eq!(order, ["P", "J2", "J1"]);
+    }
+
+    /// The work after a pin changes over from the pin's category, and the work
+    /// that fits before a later pin from what ran there until then.
+    #[test]
+    fn a_pin_leaves_its_resource_set_up_for_its_work() {
+        let on_m1 = |id: &str, category: &str| {
+            Task::new(id)
+                .with_category(category)
+                .with_activity(routed(id, &[("M1", 100)]).activities.remove(0))
+        };
+        let tasks = vec![on_m1("P", "A"), on_m1("B1", "B"), on_m1("A1", "A")];
+        let mut matrix = TransitionMatrix::new("SETUP", "M1");
+        matrix.set_transition("A", "B", 30);
+        matrix.set_transition("B", "A", 50);
+        let run = |pins: Vec<Assignment>, resumable: bool| {
+            let mut tasks = tasks.clone();
+            for task in &mut tasks {
+                task.activities[0].resumable = resumable;
+            }
+            let s = SimpleScheduler::new()
+                .with_transition_matrices(
+                    TransitionMatrixCollection::new().with_matrix(matrix.clone()),
+                )
+                .with_fixed_assignments(pins)
+                .with_decision_order(["P_O1", "B1_O1", "A1_O1"].map(String::from))
+                .schedule(&valid(&tasks, &machines(&["M1"])), 0);
+            assert!(s.violations.is_empty(), "{:?}", s.violations);
+            ["B1_O1", "A1_O1"].map(|id| {
+                let a = s.assignment_for_activity(id).expect("placed");
+                (a.start_ms, a.end_ms, a.setup_ms)
+            })
+        };
+        for resumable in [false, true] {
+            let pin = |start| vec![Assignment::new("P_O1", "P", "M1", start, start + 100)];
+            assert_eq!(run(pin(0), resumable), [(100, 230, 30), (230, 380, 50)]);
+            // B1 fits before the pin with no changeover; A1 follows the pin's A.
+            assert_eq!(run(pin(120), resumable), [(0, 100, 0), (220, 320, 0)]);
+            // A pin of nothing the problem has leaves no category behind.
+            let other = vec![Assignment::new("X", "X", "M1", 0, 100)];
+            assert_eq!(run(other, resumable)[0], (200, 330, 30));
+        }
     }
 
     #[test]

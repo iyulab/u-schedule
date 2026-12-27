@@ -301,7 +301,7 @@ mod tests {
                 &Task::new("T"),
                 timelines,
                 None,
-                &HashMap::new(),
+                &super::super::LastRun::default(),
                 resources,
                 ready,
                 &[],

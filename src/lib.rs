@@ -27,7 +27,7 @@
 //!
 //! | Feature | `SimpleScheduler` | GA decode | CP builder |
 //! |---|---|---|---|
-//! | Fixed-assignment seeding (pin) [^pin-setup] | ✅ | ❌ | ❌ |
+//! | Fixed-assignment seeding (pin) | ✅ | ❌ | ❌ |
 //! | Resource eligibility (listed candidates, else requirement type; required skills) | ✅ | ✅ | ✅ |
 //! | Multi-requirement simultaneous hold | ✅ | ❌ (single resource per activity) | refused |
 //! | Resource calendar | ✅ | ❌ | refused |
@@ -45,17 +45,6 @@
 //! [`scheduler::check_schedule`], so `Schedule::is_valid()` is
 //! meaningful on that path. Run the checker manually on GA/CP output to
 //! obtain honest violation reports.
-//!
-//! [^pin-setup]: Pins are **opaque reservations** — they never update
-//! `last_category`, so the next `TransitionMatrix`-governed activity
-//! placed on the same resource computes its changeover against the
-//! category that was current *before* the pin, understating the true
-//! setup from the pin's task. See
-//! [`scheduler::SimpleScheduler::with_fixed_assignments`] for the full
-//! writeup. **Known limitation, not yet addressed**:
-//! changeover-aware pin accounting — treat a pin as a `last_category`
-//! update so the following activity's setup reflects a transition *from*
-//! the pinned task's category.
 //!
 //! # References
 //!

@@ -15,6 +15,11 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
   activities they concern. Schedules are the same. With a companion on each of 46 machines on shifts and operators
   taken alongside, 4,000 operations are dispatched in 0.4 s instead of 2.1 s, as fast as without the companions.
 
+- The work after a pinned activity (`SimpleScheduler::with_fixed_assignments`) changes over from the pinned activity's
+  category. The pin was not read, so on a resource with a transition matrix the setup after it was the one from
+  whatever ran before the pin -- or none, when a plan is carried on around what has started. A pin of an activity the
+  problem does not have still leaves the resource set up as it was.
+
 ### Changed
 
 - A resource of capacity above one looks for a start among the bookings that overlap it, not among all it has: on the
