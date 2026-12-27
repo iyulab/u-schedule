@@ -284,7 +284,7 @@ holds no resource, pin it with the rest.
 
 ```toml
 [dependencies]
-u-schedule = "0.41"
+u-schedule = "0.42"
 ```
 
 ```rust

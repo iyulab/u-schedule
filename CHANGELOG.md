@@ -8,13 +8,14 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+## [0.42.0] - 2026-12-27
+
 ### Fixed
 
 - A companion on any resource made the dispatcher place every offer of every activity in full. Resources with companions
   are now asked for their start alone like the others, and a transition matrix or transport times cost only the
   activities they concern. Schedules are the same. With a companion on each of 46 machines on shifts and operators
   taken alongside, 4,000 operations are dispatched in 0.4 s instead of 2.1 s, as fast as without the companions.
-
 - The work after a pinned activity (`SimpleScheduler::with_fixed_assignments`) changes over from the pinned activity's
   category. The pin was not read, so on a resource with a transition matrix the setup after it was the one from
   whatever ran before the pin -- or none, when a plan is carried on around what has started. A pin of an activity the
@@ -22,6 +23,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ### Changed
 
+- **Breaking**: built on u-metaheur 0.22, whose `BrkgaConfig` a `DispatchSearch` takes. Code that builds one with
+  `BrkgaConfig::new` needs only the new version.
 - `DispatchSearch` draws its population anew, keeping the best, after 20 generations without a better schedule;
   `with_restart_after` sets how many, or 0 for never. At 300 generations of 100, on 12 shops of 20 to 40 jobs on shifts
   with due dates, the total tardiness is 20 % lower on average and higher on none by more than 1 %; on six searched for
