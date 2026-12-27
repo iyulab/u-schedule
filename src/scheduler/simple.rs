@@ -41,6 +41,7 @@
 //! revisited", *EJOR* 90(2) — the parallel (non-delay) scheme with priority
 //! rules.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::timeline::ResourceTimeline;
@@ -433,6 +434,24 @@ impl SimpleScheduler {
                     .collect()
             })
             .collect();
+        // The resources a booking on which can move the start of each activity's
+        // offer: the ones it may run on and the companions they hold.
+        let start_reads: Cow<[Vec<ResourceSet>]> =
+            if resources.iter().all(|r| r.companions.is_empty()) {
+                Cow::Borrowed(&eligible[..])
+            } else {
+                Cow::Owned(
+                    eligible
+                        .iter()
+                        .map(|steps| {
+                            steps
+                                .iter()
+                                .map(|set| set.with_companions(resources, &position))
+                                .collect()
+                        })
+                        .collect(),
+                )
+            };
         // Per task: its offer, kept until a booking can change it, and the
         // resources whose booking can (`Self::read_by`).
         let mut kept: Vec<Option<(Placement, Vec<&str>)>> = vec![None; tasks.len()];
@@ -442,7 +461,7 @@ impl SimpleScheduler {
         // Per task: what its offer's last search found, to go on from, and how many times each
         // resource has been booked, which says whether what a search found of it still holds.
         let mut memos: Vec<Option<Memo>> = tasks.iter().map(|_| None).collect();
-        let mut books = Books::new(resources.len());
+        let mut books = Books::new(resources);
         // What the rules deciding read of the context: only that is built for a decision (a
         // policy reads it itself to choose the rules, so it gets all of it).
         let fields = match &self.rules {
@@ -559,7 +578,10 @@ impl SimpleScheduler {
                         cursor[i] += 1;
                         continue;
                     }
-                    if let Some(cheap) = cheap.as_ref().filter(|_| finish_floor.is_none()) {
+                    if let Some(cheap) = cheap
+                        .as_ref()
+                        .filter(|c| finish_floor.is_none() && !c.moves_from(&came_from[i]))
+                    {
                         let own = own.get(activity.id.as_str());
                         let found = if self.offer_memos {
                             cheap.start_remembering(
@@ -740,7 +762,7 @@ impl SimpleScheduler {
                         .map(|(rid, _, _)| position[rid.as_str()]),
                 );
                 for (j, start) in quick.iter_mut().enumerate() {
-                    if start.is_some() && eligible[j][cursor[j]].meets(&booked) {
+                    if start.is_some() && start_reads[j][cursor[j]].meets(&booked) {
                         *start = None;
                     }
                 }
@@ -1056,41 +1078,24 @@ impl SimpleScheduler {
             let mut t_next = t;
             for req in &activity.resource_requirements {
                 fits.clear();
-                fits.extend(
-                    req.eligible(resources)
-                        .map(|r| r.id.as_str())
-                        .filter_map(|rid| {
-                            let d = activity.duration_on([rid]);
-                            let span = setup_for(rid, d.setup_ms) + d.process_ms + d.teardown_ms;
-                            let tl = timelines.get(rid)?;
-                            let from = t.max(arrival(rid));
-                            // What an earlier requirement of this activity already takes of the
-                            // resource counts: two requirements overload a resource of capacity
-                            // one, which then fills only one of them.
-                            let usage = req.usage
-                                + selections
-                                    .iter()
-                                    .filter(|(taken, _)| *taken == rid)
-                                    .map(|&(_, units)| units)
-                                    .sum::<i32>();
-                            let fit = if activity.resumable {
-                                tl.earliest_resumable(from, span, usage).map(|(fit, _)| fit)
-                            } else {
-                                tl.earliest_fit(from, span, usage)
-                            };
-                            // With its companions free over the same span.
-                            let fit = with_companions(
-                                fit?,
-                                span,
-                                (rid, usage),
-                                resources,
-                                any_companions,
-                                timelines,
-                                activity.resumable,
-                            )?;
-                            Some((fit, d.process_ms, rid))
-                        }),
-                );
+                fits.extend(req.eligible(resources).filter_map(|r| {
+                    let rid = r.id.as_str();
+                    let d = activity.duration_on([rid]);
+                    let span = setup_for(rid, d.setup_ms) + d.process_ms + d.teardown_ms;
+                    let from = t.max(arrival(rid));
+                    // What an earlier requirement of this activity already takes of the
+                    // resource counts: two requirements overload a resource of capacity
+                    // one, which then fills only one of them.
+                    let usage = req.usage
+                        + selections
+                            .iter()
+                            .filter(|(taken, _)| *taken == rid)
+                            .map(|&(_, units)| units)
+                            .sum::<i32>();
+                    let fit =
+                        earliest_start_on(r, usage, from, span, activity.resumable, timelines)?;
+                    Some((fit, d.process_ms, rid))
+                }));
                 // 동시각이면 짧은 처리, 그다음 자원 선언 순서 (stable sort)
                 fits.sort_by_key(|&(fit, process, _)| (fit, process));
                 if (fits.len() as i32) < req.quantity {
@@ -1418,6 +1423,7 @@ impl Default for SimpleScheduler {
 }
 
 /// A set of resources by their position in the problem, as bits.
+#[derive(Clone)]
 struct ResourceSet(Vec<u64>);
 
 impl ResourceSet {
@@ -1428,6 +1434,22 @@ impl ResourceSet {
             bits[k / 64] |= 1 << (k % 64);
         }
         Self(bits)
+    }
+
+    /// The set with the companions of its resources.
+    fn with_companions(&self, resources: &[Resource], position: &HashMap<&str, usize>) -> Self {
+        let held = resources
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| self.0[k / 64] & (1 << (k % 64)) != 0)
+            .flat_map(|(k, r)| {
+                std::iter::once(k).chain(
+                    r.companions
+                        .iter()
+                        .filter_map(|c| position.get(c.as_str()).copied()),
+                )
+            });
+        Self::of(resources.len(), held)
     }
 
     /// Whether the two sets share a resource.
@@ -1508,48 +1530,46 @@ fn companions_of<'a>(resource_id: &str, resources: &'a [Resource]) -> &'a [Strin
         .map_or(&[], |r| r.companions.as_slice())
 }
 
-/// The earliest start from `fit` on at which `resource_id`'s companions are
-/// also free (non-resumable: in working time) for `span` -- a unit each --
-/// and the resource itself still fits `usage` -- or `None` if they never are.
-fn with_companions(
-    fit: i64,
+/// The earliest start from `from` on at which `resource` fits `usage` over
+/// `span` and its companions ([`Resource::companions`]) are free over the same
+/// span, a unit each -- or `None` if they never are. The one place that says
+/// when a resource can start, for the offers placed in full and for the ones
+/// whose start alone is asked ([`proposal`]).
+fn earliest_start_on(
+    resource: &Resource,
+    usage: i32,
+    from: i64,
     span: i64,
-    (resource_id, usage): (&str, i32),
-    resources: &[Resource],
-    any_companions: bool,
-    timelines: &HashMap<String, ResourceTimeline>,
     resumable: bool,
+    timelines: &HashMap<String, ResourceTimeline>,
 ) -> Option<i64> {
-    // Finding the resource by name is a scan of them all, once for every candidate of every
-    // placement: when no resource has a companion there is nothing to find.
-    if !any_companions {
-        return Some(fit);
-    }
-    let companions = companions_of(resource_id, resources);
-    if companions.is_empty() {
-        return Some(fit);
-    }
-    let group: Vec<(&ResourceTimeline, i32)> = std::iter::once((resource_id, usage))
-        .chain(companions.iter().map(|c| (c.as_str(), 1)))
-        .map(|(id, units)| timelines.get(id).map(|tl| (tl, units)))
-        .collect::<Option<_>>()?;
-    let mut t = fit;
-    for _ in 0..MAX_FIXED_POINT_ITERS {
-        let mut next = t;
-        for (tl, units) in &group {
-            let f = if resumable {
-                tl.earliest_resumable(t, span, *units).map(|(f, _)| f)
-            } else {
-                tl.earliest_fit(t, span, *units)
-            }?;
-            next = next.max(f);
+    let fit = |timeline: &ResourceTimeline, t: i64, units: i32| {
+        if resumable {
+            timeline
+                .earliest_resumable(t, span, units)
+                .map(|(start, _)| start)
+        } else {
+            timeline.earliest_fit(t, span, units)
         }
+    };
+    let own = timelines.get(&resource.id)?;
+    let mut t = fit(own, from, usage)?;
+    if resource.companions.is_empty() {
+        return Some(t);
+    }
+    // Each pass that moves `t` goes past a booking or into a later stretch of
+    // working time, and there are finitely many of both.
+    loop {
+        let mut next = t;
+        for companion in &resource.companions {
+            next = fit(timelines.get(companion)?, next, 1)?;
+        }
+        next = fit(own, next, usage)?;
         if next == t {
             return Some(t);
         }
         t = next;
     }
-    None
 }
 
 #[cfg(test)]

@@ -10,7 +10,8 @@
 //! found to give, `at`. That is the answer for any time from the one it was asked for up to
 //! `at` itself (nothing in between could start it), as long as the resource has not been
 //! booked since: the resource's `version` says so. A decision books a few resources, so asking
-//! again costs a comparison per resource and a fresh question for the few that changed -- not
+//! again costs a comparison per resource and a fresh question for the few that changed (or
+//! whose companion did, which their own start waits for too) -- not
 //! a question per resource, and not the passes from the ready time again.
 //!
 //! This holds only where the requirements share no resource (what one takes of a resource
@@ -29,7 +30,7 @@
 use std::collections::HashMap;
 
 use super::books::Books;
-use super::{Cheap, Start};
+use super::{earliest_start_on, Cheap, Start};
 use crate::models::{Activity, Resource};
 use crate::scheduler::timeline::ResourceTimeline;
 
@@ -179,9 +180,9 @@ impl Memo {
     }
 }
 
-impl Cheap {
+impl Cheap<'_> {
     /// [`start`](Self::start), remembering in `slot` what the next ask can go on from.
-    /// `versions[k]` counts the bookings of the `k`-th resource so far, and `cursor` is the
+    /// `books` counts the bookings so far that can move each resource's start, and `cursor` is the
     /// place of `activity` among its task's.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::scheduler::simple) fn start_remembering(
@@ -195,7 +196,7 @@ impl Cheap {
         books: &mut Books,
         ready: i64,
     ) -> Start {
-        if !self.plain_world || own.is_some() || !Self::plain(activity) {
+        if own.is_some() || !self.plain(activity, resources) {
             return Start::Declined;
         }
         let from = activity.release_time.map_or(ready, |r| ready.max(r));
@@ -267,9 +268,8 @@ impl Cheap {
                     if fit.version == versions[fit.position] && fit.at >= t {
                         return true;
                     }
-                    let found = timelines
-                        .get(resources[fit.position].id.as_str())
-                        .and_then(|timeline| timeline.earliest_fit(t, span, usage));
+                    let resource = &resources[fit.position];
+                    let found = earliest_start_on(resource, usage, t, span, false, timelines);
                     match found {
                         Some(at) => {
                             fit.at = at;

@@ -6,18 +6,19 @@
 //! [`SimpleScheduler::place_activity`] finds it -- the fixed point of "every requirement can
 //! start at `t`" -- but only where that is the whole story:
 //!
-//! * no transition matrix, no companion and no transport anywhere (a booking would change
-//!   what another resource charges, holds or takes to reach);
+//! * no resource it may run on has a transition matrix (a booking would change what the
+//!   resource charges), and the work does not come from a resource with transport times
+//!   ([`Cheap::moves_from`]);
 //! * an activity that is not resumable, not split, does not overlap its previous step, has no
 //!   calendar of its own and takes as long on every resource.
 //!
 //! Anything else is [`Start::Declined`]: the caller places it in full. The equivalence with
 //! `place_activity` is pinned by the tests below, which compare the two on random ledgers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::{SimpleScheduler, MAX_FIXED_POINT_ITERS};
-use crate::models::{Activity, Resource};
+use super::{earliest_start_on, SimpleScheduler, MAX_FIXED_POINT_ITERS};
+use crate::models::{Activity, Resource, TransitionMatrixCollection};
 use crate::scheduler::timeline::ResourceTimeline;
 
 mod books;
@@ -36,21 +37,25 @@ pub(super) enum Start {
     Declined,
 }
 
-/// The cheap query, for one problem: what holds of every resource, found once.
-pub(super) struct Cheap {
-    /// No transition matrix, companion or transport anywhere.
-    plain_world: bool,
+/// The cheap query, for one problem: what holds of its resources, found once.
+pub(super) struct Cheap<'a> {
+    /// The transition matrices, if there are any.
+    matrices: Option<&'a TransitionMatrixCollection>,
+    /// The resources that take time to move on from.
+    movers: HashSet<&'a str>,
     /// The passes of the fixed-point search before it gives up, as in the full placement.
     max_passes: usize,
 }
 
-impl Cheap {
-    pub(super) fn new(scheduler: &SimpleScheduler, resources: &[Resource]) -> Self {
+impl<'a> Cheap<'a> {
+    pub(super) fn new(scheduler: &'a SimpleScheduler, resources: &'a [Resource]) -> Self {
         Self {
-            plain_world: scheduler.transition_matrices.is_empty()
-                && resources
-                    .iter()
-                    .all(|r| r.companions.is_empty() && r.transport_ms.is_empty()),
+            matrices: Some(&scheduler.transition_matrices).filter(|m| !m.is_empty()),
+            movers: resources
+                .iter()
+                .filter(|r| !r.transport_ms.is_empty())
+                .map(|r| r.id.as_str())
+                .collect(),
             max_passes: MAX_FIXED_POINT_ITERS,
         }
     }
@@ -62,12 +67,25 @@ impl Cheap {
         self
     }
 
+    /// Whether work that last ran on `came_from` takes time to reach another resource, which
+    /// [`start`](Self::start) does not know of: the offer has to be placed in full.
+    pub(super) fn moves_from(&self, came_from: &[String]) -> bool {
+        !self.movers.is_empty() && came_from.iter().any(|id| self.movers.contains(id.as_str()))
+    }
+
     /// Whether `activity` is of the kind [`start`](Self::start) answers.
-    fn plain(activity: &Activity) -> bool {
+    fn plain(&self, activity: &Activity, resources: &[Resource]) -> bool {
         !activity.resumable
             && activity.split.is_none()
             && activity.overlap.is_none()
             && activity.resource_timings.is_empty()
+            && self.matrices.is_none_or(|matrices| {
+                !activity
+                    .resource_requirements
+                    .iter()
+                    .flat_map(|req| req.eligible(resources))
+                    .any(|r| matrices.has_matrix(&r.id))
+            })
     }
 
     /// The start of `activity`'s offer from `ready` on (its task's own release, and the
@@ -80,7 +98,7 @@ impl Cheap {
         resources: &[Resource],
         ready: i64,
     ) -> Start {
-        if !self.plain_world || own.is_some() || !Self::plain(activity) {
+        if own.is_some() || !self.plain(activity, resources) {
             return Start::Declined;
         }
         let ready = activity.release_time.map_or(ready, |r| ready.max(r));
@@ -109,7 +127,7 @@ impl Cheap {
                             .filter(|(held, _)| *held == rid)
                             .map(|&(_, units)| units)
                             .sum::<i32>();
-                    let fit = timelines.get(rid)?.earliest_fit(t, span, usage)?;
+                    let fit = earliest_start_on(r, usage, t, span, false, timelines)?;
                     Some((fit, rid))
                 });
                 let fit = if wanted == 1 {
@@ -181,8 +199,31 @@ mod tests {
         }
     }
 
-    /// A pool of machines and one of operators (some with calendars or capacity above one),
-    /// with bookings laid where each fits.
+    /// Gives some of `resources` one or two companions: another machine, or a cell of its own
+    /// that nothing else asks for but that may be booked.
+    fn link(rng: &mut Lcg, resources: &mut Vec<Resource>) {
+        if !rng.chance(2) {
+            return;
+        }
+        let cells = rng.below(3) as usize;
+        for k in 0..cells {
+            resources.push(Resource::new(format!("Cell{k}"), "Cell"));
+        }
+        let n = resources.len();
+        for k in 0..n - cells {
+            for _ in 0..rng.below(3) {
+                let other = rng.below(n as u64) as usize;
+                if other != k {
+                    resources[k] = resources[k]
+                        .clone()
+                        .with_companion(resources[other].id.clone());
+                }
+            }
+        }
+    }
+
+    /// A pool of machines and one of operators (some with calendars or capacity above one, some
+    /// with companions), with bookings laid where each fits.
     fn world(rng: &mut Lcg) -> (Vec<Resource>, HashMap<String, ResourceTimeline>) {
         let mut resources: Vec<Resource> = Vec::new();
         for (kind, count) in [("Machine", 1 + rng.below(6)), ("Operator", rng.below(3))] {
@@ -204,6 +245,7 @@ mod tests {
                 resources.push(r);
             }
         }
+        link(rng, &mut resources);
         let mut timelines: HashMap<String, ResourceTimeline> = resources
             .iter()
             .map(|r| (r.id.clone(), ResourceTimeline::new(r)))
@@ -308,7 +350,7 @@ mod tests {
             for cap in [MAX_FIXED_POINT_ITERS, 3, 1] {
                 let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
                 let (resources, mut timelines) = world(&mut rng);
-                let mut books = Books::new(resources.len());
+                let mut books = Books::new(&resources);
                 let cheap = Cheap::new(&scheduler, &resources).with_max_passes(cap);
                 let mut offers: Vec<(Activity, i64, usize, Option<Memo>)> = (0..3)
                     .map(|_| (activity(&mut rng), rng.below(7_000) as i64, 0, None))
@@ -374,6 +416,7 @@ mod tests {
                 resources.push(Resource::new(format!("{kind}{k}"), kind));
             }
         }
+        link(rng, &mut resources);
         let mut timelines: HashMap<String, ResourceTimeline> = resources
             .iter()
             .map(|r| (r.id.clone(), ResourceTimeline::new(r)))
@@ -436,7 +479,7 @@ mod tests {
             for cap in [MAX_FIXED_POINT_ITERS, 5, 2, 1] {
                 let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
                 let (resources, mut timelines) = plain_world(&mut rng);
-                let mut books = Books::new(resources.len());
+                let mut books = Books::new(&resources);
                 let cheap = Cheap::new(&scheduler, &resources).with_max_passes(cap);
                 let mut offers: Vec<(Activity, i64, usize, Option<Memo>)> = (0..4)
                     .map(|_| (plain_activity(&mut rng), ready_of(&mut rng), 0, None))
@@ -520,7 +563,7 @@ mod tests {
                     .iter()
                     .map(|r| (r.id.clone(), ResourceTimeline::new(r)))
                     .collect();
-                let mut books = Books::new(resources.len());
+                let mut books = Books::new(&resources);
                 let cheap = Cheap::new(&scheduler, &resources).with_max_passes(cap);
                 let mut offers: Vec<(Activity, i64, Option<Memo>)> = (0..3)
                     .map(|_| {
@@ -713,14 +756,10 @@ mod tests {
 
     /// A problem of tasks of one to three activities on [`world`]'s resources, with now and
     /// then an activity of a kind the cheap query declines, a predecessor across tasks, an
-    /// activity that holds no resource, or a world that declines everything.
+    /// activity that holds no resource, transport times or a transition matrix.
     fn problem(rng: &mut Lcg) -> Option<(Problem, bool)> {
         let (mut resources, _) = world(rng);
-        let kind = rng.below(10);
-        if kind == 0 && resources.len() > 1 {
-            let other = resources[1].id.clone();
-            resources[0] = resources[0].clone().with_companion(other);
-        }
+        let kind = rng.below(5);
         if kind == 1 && resources.len() > 1 {
             let other = resources[1].id.clone();
             resources[0] = resources[0].clone().with_transport_to(other, 20);
@@ -949,6 +988,82 @@ mod tests {
         }
     }
 
+    /// A shop on two shifts of a week's five days: `n` jobs of 50 steps, each on one of the 46
+    /// machines and with one of 60 operators, taking all or half of one. With `linked`, a machine
+    /// holds a body of its own round the clock ([`Resource::companions`]), which changes nothing
+    /// in the schedule: nobody else asks for a body.
+    fn shifts(n: usize, linked: bool) -> Problem {
+        const HOUR: i64 = 3_600_000;
+        let mut rng = Lcg(n as u64 * 41 + 7);
+        let mut calendar = Calendar::new("shifts");
+        for day in (0..400).filter(|day| day % 7 < 5) {
+            let at = day * 24 * HOUR;
+            calendar = calendar
+                .with_window(at + 9 * HOUR, at + 20 * HOUR + HOUR / 2)
+                .with_window(at + 20 * HOUR + HOUR / 2, at + 30 * HOUR + HOUR / 2);
+        }
+        let mut resources = Vec::new();
+        for k in 0..46 {
+            let mut machine =
+                Resource::new(format!("M{k}"), "Machine").with_calendar(calendar.clone());
+            if linked {
+                resources.push(Resource::new(format!("B{k}"), "Body"));
+                machine = machine.with_companion(format!("B{k}"));
+            }
+            resources.push(machine);
+        }
+        resources.extend((0..60).map(|k| {
+            Resource::new(format!("W{k}"), "Operator")
+                .with_calendar(calendar.clone())
+                .with_capacity(2)
+        }));
+        let tasks: Vec<Task> = (0..n)
+            .map(|i| {
+                let mut task = Task::new(format!("T{i}")).with_priority(rng.below(5) as i32);
+                for s in 0..50 {
+                    task = task.with_activity(
+                        Activity::new(format!("T{i}-{s}"), format!("T{i}"), s)
+                            .with_process_time(HOUR / 4 * (1 + rng.below(12) as i64))
+                            .with_requirement(
+                                ResourceRequirement::new("Machine")
+                                    .with_candidates(vec![format!("M{}", rng.below(46))]),
+                            )
+                            .with_requirement(
+                                ResourceRequirement::new("Operator")
+                                    .with_usage(1 + rng.below(2) as i32),
+                            ),
+                    );
+                }
+                task
+            })
+            .collect();
+        Problem::new(tasks, resources).expect("a valid problem")
+    }
+
+    /// What a companion on every machine costs the dispatcher. A measurement:
+    /// `cargo test --release --lib dispatch_at_scale_linked -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement: run it in release"]
+    fn dispatch_at_scale_linked() {
+        for (n, with_reference) in [(40, true), (80, true), (200, false)] {
+            for linked in [false, true] {
+                let problem = shifts(n, linked);
+                let timed = |reference: bool| {
+                    let started = std::time::Instant::now();
+                    let schedule = dispatcher(0, false, reference).schedule(&problem, 0);
+                    (started.elapsed().as_secs_f64(), format!("{schedule:?}"))
+                };
+                let (cheap, schedule) = timed(false);
+                eprintln!("n={n:>3} linked={linked:<5} cheap {cheap:>6.2} s");
+                if with_reference {
+                    let (reference, by_reference) = timed(true);
+                    assert_eq!(schedule, by_reference, "n={n} linked={linked}");
+                    eprintln!("n={n:>3} linked={linked:<5} placed in full {reference:>6.2} s");
+                }
+            }
+        }
+    }
+
     #[test]
     fn what_it_cannot_answer_it_declines() {
         let r = vec![
@@ -988,25 +1103,42 @@ mod tests {
             cheap.start(&base(), Some(&own), &timelines, &r, 0),
             Start::Declined
         );
-        // A world with a companion, a transport or a transition matrix.
+        // A companion is part of the question: the start is when both are free.
         let mut with_companion = r.clone();
         with_companion[0] = Resource::new("M0", "Machine").with_companion("M1");
         assert_eq!(
-            Cheap::new(&scheduler, &with_companion).start(&base(), None, &timelines, &r, 0),
-            Start::Declined
+            Cheap::new(&scheduler, &with_companion).start(
+                &base().with_requirement(ResourceRequirement::new("Machine")),
+                None,
+                &timelines,
+                &with_companion,
+                0
+            ),
+            Start::At(0)
         );
+        // Work that comes from a resource with transport times is declined, and only that.
         let mut with_transport = r.clone();
         with_transport[0] = Resource::new("M0", "Machine").with_transport_to("M1", 5);
-        assert_eq!(
-            Cheap::new(&scheduler, &with_transport).start(&base(), None, &timelines, &r, 0),
-            Start::Declined
-        );
+        let cheap = Cheap::new(&scheduler, &with_transport);
+        assert!(cheap.moves_from(&["M0".to_string()]));
+        assert!(!cheap.moves_from(&["M1".to_string()]));
+        assert!(!cheap.moves_from(&[]));
+        // An activity that may run on a resource with a transition matrix, and only that.
         let matrices = crate::models::TransitionMatrixCollection::new()
             .with_matrix(crate::models::TransitionMatrix::new("m", "M0").with_default(50));
         let with_matrix = SimpleScheduler::new().with_transition_matrices(matrices);
         assert_eq!(
             Cheap::new(&with_matrix, &r).start(&base(), None, &timelines, &r, 0),
             Start::Declined
+        );
+        let elsewhere = Activity::new("A", "T", 0)
+            .with_process_time(100)
+            .with_requirement(
+                ResourceRequirement::new("Machine").with_candidates(vec!["M1".to_string()]),
+            );
+        assert_eq!(
+            Cheap::new(&with_matrix, &r).start(&elsewhere, None, &timelines, &r, 0),
+            Start::At(0)
         );
         // A calendar that cannot hold the duration is no offer, as in the full placement.
         let short =

@@ -12,8 +12,8 @@
 //! that cannot work, so where it stays is the earliest. A resource of capacity
 //! 1 — the common case — answers in O(log K) whether an interval is free
 //! (bookings kept by start, with the latest end so far) and finds a gap in one
-//! pass over the bookings after `from`; more units cost O(K²) for each booking
-//! passed in the worst case. Verified against trying every candidate start.
+//! pass over the bookings after `from`; more units cost O(log K + H²) for each
+//! booking passed, with H the bookings that overlap the interval. Verified against trying every candidate start.
 //!
 //! # Reference
 //! Kolisch & Hartmann (1999), "Heuristic algorithms for solving the
@@ -137,12 +137,10 @@ impl ResourceTimeline {
             let before_end = self.bookings.partition_point(|(b, _)| b.start_ms < end_ms);
             return Some(self.latest_end_to[before_end - 1]);
         }
-        // Until a booking ends, starting later only meets more of them.
+        // Until one of the bookings in the way ends, starting later only meets more of them.
         let next_end = self
-            .bookings
-            .iter()
+            .overlapping(start_ms, end_ms)
             .map(|(b, _)| b.end_ms)
-            .filter(|&end| end > start_ms)
             .min();
         Some(next_end.expect("a span within the capacity is held up by a booking"))
     }
@@ -188,6 +186,16 @@ impl ResourceTimeline {
             run += 1;
         }
         self.gapless = run;
+    }
+
+    /// The bookings that overlap `[start_ms, end_ms)`: looked for among the ones that start
+    /// before its end, from the first that some booking up to it still runs past its start.
+    fn overlapping(&self, start_ms: i64, end_ms: i64) -> impl Iterator<Item = &(TimeWindow, i32)> {
+        let before_end = self.bookings.partition_point(|(b, _)| b.start_ms < end_ms);
+        let over = self.latest_end_to[..before_end].partition_point(|&end| end <= start_ms);
+        self.bookings[over..before_end]
+            .iter()
+            .filter(move |(b, _)| start_ms < b.end_ms)
     }
 
     /// Whether a booking overlaps `[start_ms, end_ms)`.
@@ -279,19 +287,14 @@ impl ResourceTimeline {
         if self.capacity == 1 {
             return !self.overlapped(start_ms, end_ms);
         }
-        let overlapping: Vec<&(TimeWindow, i32)> = self
-            .bookings
-            .iter()
-            .filter(|(b, _)| b.start_ms < end_ms && start_ms < b.end_ms)
-            .collect();
-        if overlapping.iter().map(|(_, u)| u).sum::<i32>() <= room {
+        let overlapping = || self.overlapping(start_ms, end_ms);
+        if overlapping().map(|(_, u)| u).sum::<i32>() <= room {
             return true;
         }
         // The load only rises at booking starts: check each.
-        overlapping.iter().all(|(probe, _)| {
+        overlapping().all(|(probe, _)| {
             let p = probe.start_ms.max(start_ms);
-            let load: i32 = overlapping
-                .iter()
+            let load: i32 = overlapping()
                 .filter(|(b, _)| b.contains(p))
                 .map(|(_, u)| u)
                 .sum();

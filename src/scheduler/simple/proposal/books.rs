@@ -1,6 +1,7 @@
 //! What the dispatcher keeps of the bookings made so far, for the offers' memory to read.
 //!
-//! Two things are kept. How many times each resource has been booked (its `version`), which
+//! Two things are kept. How many times each resource, or a companion it
+//! holds, has been booked (its `version`), which
 //! says whether what an offer found of it still holds ([`Memo`](super::Memo)); and, for each
 //! *shape* of requirement -- the resources that can take it and how many of them it needs --
 //! where the resources stand at the end of their bookings: the time from which a requirement of
@@ -24,7 +25,7 @@ pub(super) struct Shape {
     quantity: usize,
     /// The booking generation this was read at.
     stamp: u64,
-    /// Every one of them has one unit and works round the clock: a time past the start of
+    /// Every one of them, and every companion of theirs, has one unit and works round the clock: a time past the start of
     /// their last booking finds each free from the end of its latest booking on.
     pub(super) plain: bool,
     /// The time from which `quantity` of them are free: the `quantity`-th earliest end of the
@@ -32,14 +33,19 @@ pub(super) struct Shape {
     pub(super) tail: i64,
     /// The start of the booking that starts last on any of them (`i64::MIN` if none).
     pub(super) last_start: i64,
-    /// The bookings on all of them.
+    /// The bookings on all of them (a companion's once for each of them that holds it).
     pub(super) bookings: usize,
 }
 
 /// The bookings so far.
 pub(in crate::scheduler::simple) struct Books {
-    /// How many times each resource has been booked.
+    /// How many bookings so far can move the start each resource gives: its own and its
+    /// companions'.
     versions: Vec<u32>,
+    /// The positions of each resource's companions.
+    companions: Vec<Vec<usize>>,
+    /// The positions of the resources each one is a companion of.
+    holders: Vec<Vec<usize>>,
     /// How many bookings in all: a shape read at this generation is as it is now.
     generation: u64,
     shapes: Vec<Shape>,
@@ -51,10 +57,27 @@ pub(in crate::scheduler::simple) struct Books {
 }
 
 impl Books {
-    /// No bookings yet, among `resources` resources.
-    pub(in crate::scheduler::simple) fn new(resources: usize) -> Self {
+    /// No bookings yet, among `resources`.
+    pub(in crate::scheduler::simple) fn new(resources: &[Resource]) -> Self {
+        let mut companions = vec![Vec::new(); resources.len()];
+        let mut holders = vec![Vec::new(); resources.len()];
+        if resources.iter().any(|r| !r.companions.is_empty()) {
+            let position: HashMap<&str, usize> = resources
+                .iter()
+                .enumerate()
+                .map(|(k, r)| (r.id.as_str(), k))
+                .collect();
+            for (k, r) in resources.iter().enumerate() {
+                for &c in r.companions.iter().filter_map(|c| position.get(c.as_str())) {
+                    companions[k].push(c);
+                    holders[c].push(k);
+                }
+            }
+        }
         Self {
-            versions: vec![0; resources],
+            versions: vec![0; resources.len()],
+            companions,
+            holders,
             generation: 0,
             shapes: Vec::new(),
             by_shape: HashMap::new(),
@@ -67,10 +90,13 @@ impl Books {
     /// A booking was made on the resource at `position`.
     pub(in crate::scheduler::simple) fn booked(&mut self, position: usize) {
         self.versions[position] += 1;
+        for &holder in &self.holders[position] {
+            self.versions[holder] += 1;
+        }
         self.generation += 1;
     }
 
-    /// How many times each resource has been booked.
+    /// How many bookings so far can move the start each resource gives.
     pub(super) fn versions(&self) -> &[u32] {
         &self.versions
     }
@@ -112,19 +138,24 @@ impl Books {
         shape.bookings = 0;
         self.ends.clear();
         for &position in &shape.positions {
-            match timelines.get(resources[position].id.as_str()) {
-                Some(timeline) if timeline.is_plain_unit() => {
-                    self.ends.push(timeline.latest_end().unwrap_or(i64::MIN));
-                    shape.last_start = shape
-                        .last_start
-                        .max(timeline.latest_start().unwrap_or(i64::MIN));
-                    shape.bookings += timeline.booking_count();
-                }
-                _ => {
-                    shape.plain = false;
-                    return shape;
+            // The resource is free once it and its companions are.
+            let mut end = i64::MIN;
+            for held in std::iter::once(position).chain(self.companions[position].iter().copied()) {
+                match timelines.get(resources[held].id.as_str()) {
+                    Some(timeline) if timeline.is_plain_unit() => {
+                        end = end.max(timeline.latest_end().unwrap_or(i64::MIN));
+                        shape.last_start = shape
+                            .last_start
+                            .max(timeline.latest_start().unwrap_or(i64::MIN));
+                        shape.bookings += timeline.booking_count();
+                    }
+                    _ => {
+                        shape.plain = false;
+                        return shape;
+                    }
                 }
             }
+            self.ends.push(end);
         }
         self.ends.sort_unstable();
         shape.tail = self.ends[shape.quantity - 1];
