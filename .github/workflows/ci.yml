@@ -175,6 +175,10 @@ jobs:
       - name: Binding tests (host target)
         run: cargo test --features wasm --lib
       - run: cargo clippy --features wasm --all-targets -- -D warnings
+      # A crate whose licence is not accepted, or not given, fails here rather than
+      # in the publishing workflow.
+      - name: Third-party notices can be written
+        run: mkdir -p target && python3 scripts/third_party_notices.py --features wasm --targets wasm32-unknown-unknown --output target/THIRD-PARTY-NOTICES
       # Without `--features wasm` this job compiles the crate for wasm32 with
       # `src/wasm.rs` cfg'd out -- it passed while never building the binding.
       - name: Compile the binding for its real target
