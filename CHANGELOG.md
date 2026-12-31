@@ -8,6 +8,16 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Changed
+
+- The local search of the genetic algorithm works on every late task when tardiness has a weight, not only on the chain
+  that ends last: its steps take the late tasks' critical paths in turn, and a move is ranked by what it does to every
+  task's end (Mati, Dauzère-Pérès & Lahlou 2011). `solve_jobshop` then also keeps the schedules of a generation distinct
+  in fitness (`GaConfig::with_distinct_fitness`), so that copies of one do not fill the population. On 33 job shops of
+  10 jobs on 10 machines with due dates the total tardiness after 30 s is 8 % lower, on 36 of 15 to 20 jobs on 10 to 15
+  machines 12 % lower, on 20 flexible ones after 8 s 5 % lower. The same seed gives another schedule than before where
+  a task has a due date and `tardiness_weight` is above 0 (the default is 0.5); otherwise the schedules are the same.
+
 ### Added
 
 - The npm package carries `LICENSE` and `THIRD-PARTY-NOTICES`: the crates compiled into the WebAssembly module, with their

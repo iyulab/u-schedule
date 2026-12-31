@@ -15,6 +15,14 @@
 //! as the order the improved schedule was built in (Lamarckian), so the search
 //! the GA runs next starts from it.
 //!
+//! Total tardiness is no function of that one path: each late task has its own,
+//! the longest one to its last activity, and shortening any of them may lower
+//! it. The steps then take the late tasks' paths in turn, and a move is judged
+//! by what it does to every task's completion, from the longest path behind
+//! each activity to each task's end (Mati, Dauzère-Pérès & Lahlou 2011, "A
+//! general approach for optimizing regular criteria in the job-shop scheduling
+//! problem").
+//!
 //! Where activities choose among resources, a critical activity may also move
 //! to another of its candidates -- the flexible job shop's assignment move
 //! (Mastrolilli & Gambardella 2000, "Effective neighbourhood functions for the
@@ -78,6 +86,7 @@ impl SchedulingGaProblem {
             seq[ix.resource[a].expect("checked above")].push(a);
         }
 
+        let goal = Goal::new(self, &view);
         let mut scratch = Scratch::new(n);
         if !self.time_sequences(&view, &ix, &seq, &links, &mut scratch) {
             return;
@@ -96,15 +105,25 @@ impl SchedulingGaProblem {
         // (activity, the resource it left, until): moving it back is forbidden.
         let mut left: Vec<(usize, usize, usize)> = Vec::new();
         let flexible = self.activities.iter().any(|a| a.candidates.len() > 1);
+        let mut stuck = 0;
         'steps: for step in 0..self.local_search_steps {
             taboo.retain(|&(_, _, until)| until > step);
             left.retain(|&(_, _, until)| until > step);
             let mut best: Option<(f64, Move)> = None;
-            let path = self.critical_path(&view, &ix, &seq, &placed, &links);
+            // One path a step, in turn: the moves of every late task's path are
+            // so many that estimating them all takes most of the time and
+            // leaves a third of the steps.
+            let lasts = goal.last_activities(&placed);
+            if lasts.is_empty() {
+                break;
+            }
+            let last = lasts[step % lasts.len()];
+            let path = self.critical_path(&view, &ix, &seq, &placed, &links, last);
+            let ahead = Ahead::new(&goal, &seq, &placed, &links);
             let mut moves = Self::block_moves(&ix, &seq, &path);
-            self.keep_best_estimated(&view, &seq, &placed, &links, &mut moves);
+            self.keep_best_estimated(&view, &seq, &placed, &links, &ahead, &mut moves);
             if flexible {
-                moves.extend(self.reassignments(&view, &ix, &seq, &placed, &links, &path));
+                moves.extend(self.reassignments(&view, &ix, &seq, &placed, &links, &ahead, &path));
             }
             for m in moves {
                 if deadline.passed() {
@@ -132,8 +151,14 @@ impl SchedulingGaProblem {
                 self.apply(&mut ix, &mut seq, m, true);
             }
             let Some((f, m)) = best else {
+                // Nothing to do on this path: the others may have a move.
+                stuck += 1;
+                if stuck < lasts.len() {
+                    continue;
+                }
                 break;
             };
+            stuck = 0;
             match m {
                 Move::Swap(..) | Move::Shift { .. } => {
                     let (u, v) = m.pair(&seq).expect("a block move has a pair");
@@ -209,14 +234,15 @@ impl SchedulingGaProblem {
 
     /// The moves of a critical activity to another of its candidates that
     /// look best, [`TIMED_SWAPS`] of them. On each candidate the activity goes
-    /// where the longest path through it -- the later of its task
+    /// where the longest paths through it -- the later of its task
     /// predecessor's and its new machine predecessor's ends, its time there,
     /// and the longer of the tails after its task successor and its new
-    /// machine successor -- is shortest, among the positions that cannot close
+    /// machine successor -- cost least, among the positions that cannot close
     /// a cycle: after nothing that starts once it ends, before nothing that
     /// ends before it starts (Mastrolilli & Gambardella 2000). The moves are
-    /// ranked by that length, from the current heads and tails, so with
+    /// ranked by that cost, from the current heads and tails, so with
     /// setups or transport times it is a ranking, not a bound.
+    #[allow(clippy::too_many_arguments)]
     fn reassignments(
         &self,
         view: &TaskView<'_>,
@@ -224,12 +250,14 @@ impl SchedulingGaProblem {
         seq: &[Vec<usize>],
         placed: &Placed,
         links: &Links,
+        ahead: &Ahead<'_>,
         path: &[usize],
     ) -> Vec<Move> {
-        let tail = Self::tails(seq, placed, links);
-        let span = |a: usize| placed.end[a] - placed.start[a];
-        let after = |x: usize| span(x) + tail[x];
-        let mut moves: Vec<(i64, i64, Move)> = Vec::new();
+        let mut moves: Vec<(f64, i64, Move)> = Vec::new();
+        let mut rest = ahead.nothing();
+        let mut behind = ahead.nothing();
+        let mut ends = ahead.nothing();
+        let mut without = ahead.nothing();
         for &a in path {
             let Some(from) = ix.resource[a] else {
                 continue;
@@ -247,13 +275,23 @@ impl SchedulingGaProblem {
                         .max()
                         .unwrap_or(0),
                 );
-            let rest = links.task_succ[a]
-                .map(|succ| (succ, 0))
-                .into_iter()
-                .chain(links.waiting_on[a].iter().copied())
-                .map(|(succ, lag)| lag + after(succ))
-                .max()
-                .unwrap_or(0);
+            ahead.behind_tasks(a, links, &mut rest);
+            // What followed it on the resource it leaves still leads to its
+            // ends, from where it can start then. One end alone is ranked by
+            // the paths through the activity.
+            without.fill(NONE);
+            if let (true, Some(&x)) = (without.len() > 1, seq[from].get(at + 1)) {
+                let start = at
+                    .checked_sub(1)
+                    .map_or(0, |k| placed.end[seq[from][k]])
+                    .max(links.task_pred[x].map_or(0, |t| placed.end[t]))
+                    .max(self.release_of(view, x));
+                ahead.reach(
+                    &mut without,
+                    start + placed.end[x] - placed.start[x],
+                    ahead.tail(x),
+                );
+            }
             for candidate in &self.activities[a].candidates {
                 let Some(&to) = self.resource_index.get(candidate) else {
                     continue;
@@ -271,18 +309,25 @@ impl SchedulingGaProblem {
                     .iter()
                     .take_while(|&&x| placed.start[x] < placed.end[a])
                     .count();
-                let Some((length, pos)) = (first..=last)
-                    .map(|pos| {
-                        let before = pos.checked_sub(1).map_or(0, |k| placed.end[on[k]]);
-                        let behind = on.get(pos).map_or(0, |&x| after(x));
-                        (head.max(before) + time + rest.max(behind), pos)
-                    })
-                    .min()
-                else {
+                let mut best: Option<(f64, usize)> = None;
+                for pos in first..=last {
+                    let before = pos.checked_sub(1).map_or(0, |k| placed.end[on[k]]);
+                    behind.copy_from_slice(&rest);
+                    if let Some(&x) = on.get(pos) {
+                        ahead.raise(&mut behind, x, 0);
+                    }
+                    ends.copy_from_slice(&without);
+                    ahead.reach(&mut ends, head.max(before) + time, &behind);
+                    let cost = ahead.cost(&[a], &mut ends);
+                    if best.is_none_or(|(b, _)| cost < b) {
+                        best = Some((cost, pos));
+                    }
+                }
+                let Some((cost, pos)) = best else {
                     continue;
                 };
                 moves.push((
-                    length,
+                    cost,
                     time,
                     Move::Reassign {
                         activity: a,
@@ -294,7 +339,7 @@ impl SchedulingGaProblem {
                 ));
             }
         }
-        moves.sort_by_key(|&(length, time, _)| (length, time));
+        moves.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         moves
             .into_iter()
             .take(TIMED_SWAPS)
@@ -302,33 +347,9 @@ impl SchedulingGaProblem {
             .collect()
     }
 
-    /// The longest path from the end of each activity of the timed sequences
-    /// to the schedule's end, through machine and task successors.
-    fn tails(seq: &[Vec<usize>], placed: &Placed, links: &Links) -> Vec<i64> {
-        let n = placed.start.len();
-        let mut machine_succ: Vec<Option<usize>> = vec![None; n];
-        for s in seq {
-            for pair in s.windows(2) {
-                machine_succ[pair[0]] = Some(pair[1]);
-            }
-        }
-        let mut tail = vec![0i64; n];
-        for &a in placed.order.iter().rev() {
-            tail[a] = [machine_succ[a], links.task_succ[a]]
-                .into_iter()
-                .flatten()
-                .map(|succ| (succ, 0))
-                .chain(links.waiting_on[a].iter().copied())
-                .map(|(succ, lag)| lag + placed.end[succ] - placed.start[succ] + tail[succ])
-                .max()
-                .unwrap_or(0);
-        }
-        tail
-    }
-
-    /// A critical path of the timed sequences, first activity first: walked
-    /// back from the one that ends last, preferring a machine predecessor that
-    /// ends where an activity starts, so a block grows as far as it can.
+    /// A critical path of the timed sequences to the end of `last`, first
+    /// activity first: walked back from it, preferring a machine predecessor
+    /// that ends where an activity starts, so a block grows as far as it can.
     fn critical_path(
         &self,
         view: &TaskView<'_>,
@@ -336,10 +357,8 @@ impl SchedulingGaProblem {
         seq: &[Vec<usize>],
         placed: &Placed,
         links: &Links,
+        last: usize,
     ) -> Vec<usize> {
-        let Some(last) = placed.order.iter().copied().max_by_key(|&a| placed.end[a]) else {
-            return Vec::new();
-        };
         // Position of each activity in its machine's sequence.
         let mut position = vec![0usize; self.activities.len()];
         for s in seq {
@@ -347,9 +366,6 @@ impl SchedulingGaProblem {
                 position[a] = i;
             }
         }
-        // The critical path, walked back from the last activity: a machine
-        // predecessor that ends where this one starts is preferred, so a block
-        // grows as far as it can.
         let mut path = vec![last];
         let mut a = last;
         loop {
@@ -448,7 +464,7 @@ impl SchedulingGaProblem {
     /// Cuts `moves` to the few that look best, so that only those are timed in
     /// full. A block move reorders one stretch of a machine sequence and
     /// changes the heads and tails of just the activities in it, which gives
-    /// the longest path through the stretch from the current heads before it
+    /// the longest paths through the stretch from the current heads before it
     /// and tails after it without timing the sequences again -- for a swap of
     /// two neighbours, Taillard's estimate (1994, "Parallel taboo search
     /// techniques for the job shop scheduling problem"). The estimate follows
@@ -460,41 +476,57 @@ impl SchedulingGaProblem {
         seq: &[Vec<usize>],
         placed: &Placed,
         links: &Links,
+        ahead: &Ahead<'_>,
         moves: &mut Vec<Move>,
     ) {
         if moves.len() <= TIMED_SWAPS {
             return;
         }
         let span = |a: usize| placed.end[a] - placed.start[a];
-        let tail = Self::tails(seq, placed, links);
-        let ends = |x: Option<usize>| x.map_or(0, |x| placed.end[x]);
-        let after = |x: Option<usize>| x.map_or(0, |x| span(x) + tail[x]);
-        // The longest path through a stretch `lo..=hi` of machine `r` put in
-        // `order`, from the heads before it and the tails after it.
-        let through = |r: usize, lo: usize, hi: usize, order: &[usize]| {
-            let mut head = ends(lo.checked_sub(1).map(|k| seq[r][k]));
-            let mut heads = Vec::with_capacity(order.len());
+        let before = |x: Option<usize>| x.map_or(0, |x| placed.end[x]);
+        let mut heads: Vec<i64> = Vec::new();
+        let mut next = ahead.nothing();
+        let mut tail = ahead.nothing();
+        let mut ends = ahead.nothing();
+        // What the longest paths through a stretch `lo..=hi` of machine `r` put
+        // in `order` cost, from the heads before it and the tails after it.
+        let mut through = |r: usize, lo: usize, hi: usize, order: &[usize]| {
+            let mut head = before(lo.checked_sub(1).map(|k| seq[r][k]));
+            heads.clear();
             for &x in order {
-                let h = ends(links.task_pred[x])
+                let h = before(links.task_pred[x])
                     .max(head)
                     .max(self.release_of(view, x));
                 heads.push(h);
                 head = h + span(x);
             }
-            let mut next = after(seq[r].get(hi + 1).copied());
-            let mut longest = 0;
-            for (&x, &h) in order.iter().zip(&heads).rev() {
-                let t = after(links.task_succ[x]).max(next);
-                longest = longest.max(h + span(x) + t);
-                next = span(x) + t;
+            next.fill(NONE);
+            if let Some(&x) = seq[r].get(hi + 1) {
+                ahead.raise(&mut next, x, 0);
             }
-            longest
+            ends.fill(NONE);
+            for (&x, &h) in order.iter().zip(&heads).rev() {
+                ahead.behind_task(x, links.task_succ[x], &mut tail);
+                for (t, &n) in tail.iter_mut().zip(&next) {
+                    *t = (*t).max(n);
+                }
+                ahead.reach(&mut ends, h + span(x), &tail);
+                for (n, &t) in next.iter_mut().zip(&tail) {
+                    *n = if t == NONE { NONE } else { span(x) + t };
+                }
+            }
+            ahead.cost(order, &mut ends)
         };
-        moves.sort_by_cached_key(|&m| {
-            let (r, lo, hi, order) = m.stretch(seq);
-            through(r, lo, hi, &order)
-        });
-        moves.truncate(TIMED_SWAPS);
+        let mut costs: Vec<(f64, Move)> = moves
+            .iter()
+            .map(|&m| {
+                let (r, lo, hi, order) = m.stretch(seq);
+                (through(r, lo, hi, &order), m)
+            })
+            .collect();
+        costs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        moves.clear();
+        moves.extend(costs.into_iter().take(TIMED_SWAPS).map(|(_, m)| m));
     }
 
     /// Times the machine sequences `seq` into `scratch.placed`: every activity
@@ -567,6 +599,193 @@ impl SchedulingGaProblem {
             }
         }
         placed.order.len() == n
+    }
+}
+
+/// No path leads there.
+const NONE: i64 = i64::MIN;
+
+/// What the search minimizes, as a cost of the ends that count: the
+/// schedule's alone, or every task's when tardiness has a weight and some task
+/// has a deadline.
+struct Goal<'a> {
+    weight: f64,
+    task_of: &'a [usize],
+    /// Each task's deadline; empty when the schedule's end is all that counts.
+    deadline: &'a [Option<i64>],
+}
+
+impl<'a> Goal<'a> {
+    fn new(problem: &'a SchedulingGaProblem, view: &'a TaskView<'_>) -> Self {
+        let late = problem.tardiness_weight > 0.0 && view.deadline.iter().any(Option::is_some);
+        Self {
+            weight: problem.tardiness_weight,
+            task_of: &problem.task_of,
+            deadline: if late { &view.deadline } else { &[] },
+        }
+    }
+
+    /// How many ends count.
+    fn ends(&self) -> usize {
+        self.deadline.len().max(1)
+    }
+
+    /// Which of them is the end of `activity`'s task.
+    fn end_of(&self, activity: usize) -> usize {
+        if self.deadline.is_empty() {
+            0
+        } else {
+            self.task_of[activity]
+        }
+    }
+
+    /// The cost of a schedule with these ends.
+    fn cost(&self, ends: &[i64]) -> f64 {
+        let last = ends.iter().copied().max().unwrap_or(0) as f64;
+        if self.deadline.is_empty() {
+            return last;
+        }
+        let late: i64 = ends
+            .iter()
+            .zip(self.deadline)
+            .map(|(&end, &deadline)| tardiness_ms(end, deadline))
+            .sum();
+        (1.0 - self.weight) * last + self.weight * late as f64
+    }
+
+    /// The activities whose ends make the cost: the one that ends last, and
+    /// the last one of every late task.
+    fn last_activities(&self, placed: &Placed) -> Vec<usize> {
+        let mut last = Vec::new();
+        if self.deadline.is_empty() || self.weight < 1.0 {
+            last.extend(placed.order.iter().copied().max_by_key(|&a| placed.end[a]));
+        }
+        let mut of_task: Vec<Option<usize>> = vec![None; self.deadline.len()];
+        if !self.deadline.is_empty() {
+            for &a in &placed.order {
+                let l = &mut of_task[self.task_of[a]];
+                if l.is_none_or(|b| placed.end[a] >= placed.end[b]) {
+                    *l = Some(a);
+                }
+            }
+        }
+        last.extend(
+            of_task
+                .into_iter()
+                .zip(self.deadline)
+                .filter_map(|(a, &d)| a.filter(|&a| tardiness_ms(placed.end[a], d) > 0)),
+        );
+        last
+    }
+}
+
+/// The longest paths of timed sequences from the end of each activity to the
+/// ends that count, through machine and task successors.
+struct Ahead<'a> {
+    goal: &'a Goal<'a>,
+    placed: &'a Placed,
+    /// By activity, then by end; [`NONE`] where no path leads.
+    tail: Vec<i64>,
+    /// The ends as they are.
+    ends: Vec<i64>,
+}
+
+impl<'a> Ahead<'a> {
+    fn new(goal: &'a Goal<'a>, seq: &[Vec<usize>], placed: &'a Placed, links: &Links) -> Self {
+        let n = placed.start.len();
+        let mut machine_succ: Vec<Option<usize>> = vec![None; n];
+        for s in seq {
+            for pair in s.windows(2) {
+                machine_succ[pair[0]] = Some(pair[1]);
+            }
+        }
+        let mut ahead = Self {
+            goal,
+            placed,
+            tail: vec![NONE; n * goal.ends()],
+            ends: vec![0; goal.ends()],
+        };
+        let mut row = ahead.nothing();
+        for &a in placed.order.iter().rev() {
+            ahead.behind_tasks(a, links, &mut row);
+            if let Some(succ) = machine_succ[a] {
+                ahead.raise(&mut row, succ, 0);
+            }
+            let at = a * row.len();
+            ahead.tail[at..at + row.len()].copy_from_slice(&row);
+            let end = &mut ahead.ends[goal.end_of(a)];
+            *end = (*end).max(placed.end[a]);
+        }
+        ahead
+    }
+
+    /// A row with a path to no end.
+    fn nothing(&self) -> Vec<i64> {
+        vec![NONE; self.goal.ends()]
+    }
+
+    fn tail(&self, a: usize) -> &[i64] {
+        let ends = self.goal.ends();
+        &self.tail[a * ends..(a + 1) * ends]
+    }
+
+    /// Lengthens the paths of `row` to those that go on with `next`, `lag`
+    /// later.
+    fn raise(&self, row: &mut [i64], next: usize, lag: i64) {
+        let on = lag + self.placed.end[next] - self.placed.start[next];
+        for (r, &t) in row.iter_mut().zip(self.tail(next)) {
+            if t != NONE {
+                *r = (*r).max(on + t);
+            }
+        }
+    }
+
+    /// The paths from the end of `a` to its own task's end and on with the
+    /// step after it.
+    fn behind_task(&self, a: usize, succ: Option<usize>, row: &mut [i64]) {
+        row.fill(NONE);
+        row[self.goal.end_of(a)] = 0;
+        if let Some(succ) = succ {
+            self.raise(row, succ, 0);
+        }
+    }
+
+    /// [`behind_task`](Self::behind_task), and on with what waits for `a` in
+    /// other tasks.
+    fn behind_tasks(&self, a: usize, links: &Links, row: &mut [i64]) {
+        self.behind_task(a, links.task_succ[a], row);
+        for &(succ, lag) in &links.waiting_on[a] {
+            self.raise(row, succ, lag);
+        }
+    }
+
+    /// Puts off each of `ends` to where the paths of `row` lead from `from`.
+    fn reach(&self, ends: &mut [i64], from: i64, row: &[i64]) {
+        for (end, &t) in ends.iter_mut().zip(row) {
+            if t != NONE {
+                *end = (*end).max(from + t);
+            }
+        }
+    }
+
+    /// The cost when the longest paths through `moved` lead to `ends`. An end
+    /// whose critical path passes none of `moved` comes no earlier than it
+    /// does: that path is still there.
+    fn cost(&self, moved: &[usize], ends: &mut [i64]) -> f64 {
+        if ends.len() > 1 {
+            for (k, end) in ends.iter_mut().enumerate() {
+                let now = self.ends[k];
+                let on_path = moved.iter().any(|&x| {
+                    let t = self.tail(x)[k];
+                    t != NONE && self.placed.end[x] + t >= now
+                });
+                if !on_path {
+                    *end = (*end).max(now);
+                }
+            }
+        }
+        debug_assert!(!ends.contains(&NONE), "every end is reached by some path");
+        self.goal.cost(ends)
     }
 }
 

@@ -2272,6 +2272,12 @@ fn jobshop(input: &JobShopInput) -> Result<JobShopOutput, WireError> {
         .with_stagnation_limit(counts.stagnation_limit)
         .with_mutation_rate(input.ga_config.mutation_rate)
         .with_elite_ratio(elite_ratio)
+        // Many orders have the same total tardiness, and copies of one good
+        // schedule would soon be the whole population.
+        .with_distinct_fitness(
+            input.ga_config.tardiness_weight > 0.0
+                && input.jobs.iter().any(|j| j.due_date.is_some()),
+        )
         .with_parallel(false); // WASM is single-threaded
 
     if let Some(seed) = counts.seed {

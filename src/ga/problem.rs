@@ -969,7 +969,7 @@ impl GaProblem for SchedulingGaProblem {
 mod tests {
     use super::*;
     use crate::ga::operators::{CrossoverType, MutationType};
-    use crate::models::{Activity, ActivityDuration, ResourceRequirement, Task};
+    use crate::models::{Activity, ActivityDuration, ResourceRequirement, Task, ViolationType};
     use rand::rngs::SmallRng;
     use rand::SeedableRng;
     use u_metaheur::ga::{GaConfig, GaRunner};
@@ -1514,6 +1514,82 @@ mod tests {
         assert!(shortened > 0);
     }
 
+    /// The same with due dates, weighed alone: the search never adds
+    /// tardiness, whichever resource it moves an activity to.
+    #[test]
+    fn the_local_search_never_adds_tardiness_to_flexible_schedules() {
+        let mut rng = SmallRng::seed_from_u64(5);
+        let machines = 3;
+        let resources: Vec<Resource> = (0..machines)
+            .map(|m| Resource::new(format!("M{m}"), "Machine"))
+            .collect();
+        let mut improved = 0;
+        for _ in 0..15 {
+            let tasks: Vec<Task> = (0..4)
+                .map(|j| {
+                    let id = format!("J{j}");
+                    (0..3).fold(
+                        Task::new(&id).with_deadline(rng.random_range(5..60)),
+                        |task, k| {
+                            let first = rng.random_range(0..machines);
+                            let second = (first + 1) % machines;
+                            let (a, b) = (rng.random_range(1..20), rng.random_range(1..20));
+                            task.with_activity(
+                                Activity::new(format!("{id}-O{k}"), &id, k)
+                                    .with_process_time(a.max(b))
+                                    .with_duration_on(
+                                        format!("M{first}"),
+                                        ActivityDuration::fixed(a),
+                                    )
+                                    .with_duration_on(
+                                        format!("M{second}"),
+                                        ActivityDuration::fixed(b),
+                                    )
+                                    .with_requirement(
+                                        ResourceRequirement::new("Machine").with_candidates(vec![
+                                            format!("M{first}"),
+                                            format!("M{second}"),
+                                        ]),
+                                    ),
+                            )
+                        },
+                    )
+                })
+                .collect();
+            let problem = valid(&tasks, &resources);
+            let ga = SchedulingGaProblem::new(&problem)
+                .with_tardiness_weight(1.0)
+                .expect("a weight in [0, 1]");
+            let input = crate::scheduler::FeasibilityInput {
+                tasks: problem.tasks(),
+                resources: problem.resources(),
+                constraints: &[],
+            };
+            let late = |schedule: &Schedule| -> i64 {
+                let index = schedule.index();
+                tasks
+                    .iter()
+                    .map(|t| {
+                        let end = index.task_completion_time(&t.id).expect("scheduled");
+                        crate::models::tardiness_ms(end, t.deadline)
+                    })
+                    .sum()
+            };
+            for _ in 0..5 {
+                let mut chromosome = ga.create_individual(&mut rng);
+                let before = late(&ga.decode_semi_active(&chromosome));
+                ga.improve(&mut chromosome, &Deadline::start(None));
+                let schedule = ga.decode_semi_active(&chromosome);
+                assert!(late(&schedule) <= before);
+                let mut violations = crate::scheduler::check_schedule(&schedule, &input);
+                violations.retain(|v| v.violation_type != ViolationType::DeadlineMiss);
+                assert!(violations.is_empty(), "{violations:?}");
+                improved += usize::from(late(&schedule) < before);
+            }
+        }
+        assert!(improved > 0);
+    }
+
     /// With the steps at 0 the local search leaves the chromosome as it is.
     #[test]
     fn no_local_search_steps_leave_the_chromosome_alone() {
@@ -1581,6 +1657,66 @@ mod tests {
             // The whole run, not only where it ended.
             assert_eq!(means, first_means);
         }
+    }
+
+    /// Two machines that share nothing, each with a long task before a short
+    /// one that is due first. Only the later machine's end is the schedule's.
+    fn two_shops_out_of_order() -> (Vec<Task>, Vec<Resource>) {
+        let task = |id: &str, machine: &str, ms: i64, due: i64| {
+            Task::new(id).with_deadline(due).with_activity(
+                Activity::new(format!("{id}_1"), id, 1)
+                    .with_duration(ActivityDuration::fixed(ms))
+                    .with_requirement(
+                        ResourceRequirement::new("M").with_candidates(vec![machine.to_string()]),
+                    ),
+            )
+        };
+        (
+            vec![
+                task("L1", "M1", 10, 11),
+                task("S1", "M1", 1, 1),
+                task("L2", "M2", 20, 21),
+                task("S2", "M2", 1, 1),
+            ],
+            vec![Resource::new("M1", "M"), Resource::new("M2", "M")],
+        )
+    }
+
+    fn in_order(problem: &SchedulingGaProblem, tasks: &[&str]) -> ScheduleChromosome {
+        let mut c = problem.create_individual(&mut SmallRng::seed_from_u64(1));
+        c.osv = tasks.iter().map(|t| t.to_string()).collect();
+        c
+    }
+
+    /// A late task is reached though the schedule ends elsewhere.
+    #[test]
+    fn the_local_search_works_on_every_late_task() {
+        let (tasks, resources) = two_shops_out_of_order();
+        let ga = SchedulingGaProblem::new(&valid(&tasks, &resources))
+            .with_tardiness_weight(1.0)
+            .expect("a weight in [0, 1]");
+        let mut c = in_order(&ga, &["L1", "S1", "L2", "S2"]);
+        ga.improve(&mut c, &Deadline::start(None));
+        assert_eq!(ga.evaluate(&c), 0.0, "{:?}", c.osv);
+    }
+
+    /// Without a weight on tardiness the deadlines change nothing.
+    #[test]
+    fn deadlines_without_a_weight_do_not_steer_the_local_search() {
+        let (tasks, resources) = two_shops_out_of_order();
+        let mut open = tasks.clone();
+        for t in &mut open {
+            t.deadline = None;
+        }
+        let improved = |tasks: &[Task]| {
+            let ga = SchedulingGaProblem::new(&valid(tasks, &resources))
+                .with_tardiness_weight(0.0)
+                .expect("a weight in [0, 1]");
+            let mut c = in_order(&ga, &["L1", "S1", "L2", "S2"]);
+            ga.improve(&mut c, &Deadline::start(None));
+            c.osv
+        };
+        assert_eq!(improved(&tasks), improved(&open));
     }
 
     #[test]

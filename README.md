@@ -131,9 +131,12 @@ of its activities to its front or back (Zhang et al. 2007), so the search
 estimates those moves from the current heads and tails, times the three that
 look best and makes the best, even when it lengthens the schedule, forbidding
 the undoing of a move for six steps (taboo search) so that it leaves the local
-optimum a plain descent stops in; it writes the best order seen back. Without
-the local search (`local_search_steps` 0) the same GA was at 16.4 %, with a
-descent that stops at its first optimum (20 swaps) at 10.0 %. The run is
+optimum a plain descent stops in; it writes the best order seen back. When
+tardiness has a weight, the steps take the late tasks' own paths in turn and a
+move is ranked by what it does to every task's end (Mati, Dauzère-Pérès &
+Lahlou 2011).
+Without the local search (`local_search_steps` 0) the same GA was at 16.4 %,
+with a descent that stops at its first optimum (20 swaps) at 10.0 %. The run is
 reproducible: the same seed gives the same schedule.
 
 Where activities choose among resources (a flexible job shop), crossover also
