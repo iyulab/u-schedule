@@ -40,6 +40,7 @@
       "summary": "Orders jobs on one or more identical machines by a dispatching rule (SPT, LPT, EDD, FCFS, CR, WSPT, MST, S/RO, ATC, LWKR, MWKR or PRIORITY), honouring release times, and reports each job's start and end, the makespan, the total tardiness and each machine's busy time and utilization.",
       "input": {
         "schema": "schemas/wasm.schema.json#/$defs/run_schedule.input",
+        "arguments": ["input"],
         "freshness_test": "src/wasm.rs::engine_card_tests::the_schemas_are_generated_from_the_binding_types"
       },
       "output": {
@@ -105,6 +106,7 @@
       "summary": "A job-shop schedule found by a genetic algorithm over operation sequences, with optional machine alternatives, release times, due dates, transport times between machines and a weight on tardiness; reports every operation's machine and times, each job's completion and tardiness, the makespan and why the search stopped.",
       "input": {
         "schema": "schemas/wasm.schema.json#/$defs/solve_jobshop.input",
+        "arguments": ["problem"],
         "freshness_test": "src/wasm.rs::engine_card_tests::the_schemas_are_generated_from_the_binding_types"
       },
       "output": {
@@ -180,6 +182,7 @@
       "summary": "Whether a schedule keeps its job-shop problem, read as solve_jobshop reads it: each step of each job placed once, on a machine it can run on, for its processing time, after the step ahead of it and the job's release, no two steps on one machine at once, and the reported makespan equal to the latest end; lists every rule broken.",
       "input": {
         "schema": "schemas/wasm.schema.json#/$defs/check_jobshop.input",
+        "arguments": ["input"],
         "freshness_test": "src/wasm.rs::engine_card_tests::the_schemas_are_generated_from_the_binding_types"
       },
       "output": {
@@ -228,6 +231,7 @@
       "summary": "A better order for the same dispatching: a biased random-key genetic algorithm gives each operation a key and the dispatcher decodes each set of keys (the job whose next operation has the lower key first), so every schedule considered is one run_schedule could build; returns the better of the best keyed schedule and config.rule's own -- never worse than run_schedule -- with its cost ((1 - w) makespan + w total tardiness), the rule's cost, the generations run and why it stopped.",
       "input": {
         "schema": "schemas/wasm.schema.json#/$defs/search_schedule.input",
+        "arguments": ["input", "search"],
         "freshness_test": "src/wasm.rs::engine_card_tests::the_schemas_are_generated_from_the_binding_types"
       },
       "output": {
