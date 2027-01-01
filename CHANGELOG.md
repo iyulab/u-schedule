@@ -24,6 +24,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ### Fixed
 
+- `Schedule::resource_utilization`, `Schedule::all_utilizations` and the indicators built on them count the time a resource is busy once:
+  activities side by side on a capacity above one were added up, and a resource could be over 100 % utilized.
 - WebAssembly: an array where an object belongs (`run_schedule([jobs])`, `jobs: [["a", 5]]`) was read as the object's fields in order; it is refused
   (`malformed_input`, at its position).
 - An activity that is placed in full (with a transition matrix, split, or its own calendar, for instance) and two of whose

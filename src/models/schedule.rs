@@ -437,18 +437,17 @@ impl Schedule {
             .collect()
     }
 
-    /// Computes resource utilization: busy_time / horizon.
+    /// Computes resource utilization: busy_time / horizon, where a resource is
+    /// busy while anything runs on it -- activities side by side, or in one
+    /// load, count once.
     ///
     /// Returns `None` if `horizon_ms` is zero.
     pub fn resource_utilization(&self, resource_id: &str, horizon_ms: i64) -> Option<f64> {
         if horizon_ms <= 0 {
             return None;
         }
-        let busy: i64 = self
-            .assignments_for_resource(resource_id)
-            .iter()
-            .map(|a| a.duration_ms())
-            .sum();
+        let spans = self.assignments_for_resource(resource_id);
+        let busy = busy_ms(spans.iter().map(|a| (a.start_ms, a.end_ms)).collect());
         Some(busy as f64 / horizon_ms as f64)
     }
 
@@ -461,14 +460,17 @@ impl Schedule {
             return HashMap::new();
         }
 
-        let mut resource_busy: HashMap<String, i64> = HashMap::new();
+        let mut spans: HashMap<&str, Vec<(i64, i64)>> = HashMap::new();
         for a in &self.assignments {
-            *resource_busy.entry(a.resource_id.clone()).or_insert(0) += a.duration_ms();
+            spans
+                .entry(a.resource_id.as_str())
+                .or_default()
+                .push((a.start_ms, a.end_ms));
         }
 
-        resource_busy
+        spans
             .into_iter()
-            .map(|(id, busy)| (id, busy as f64 / horizon as f64))
+            .map(|(id, spans)| (id.to_string(), busy_ms(spans) as f64 / horizon as f64))
             .collect()
     }
 
@@ -560,6 +562,18 @@ impl<'a> ScheduleIndex<'a> {
     }
 }
 
+/// The time covered by at least one of `spans` (start, end).
+fn busy_ms(mut spans: Vec<(i64, i64)>) -> i64 {
+    spans.sort_unstable();
+    let mut covered_to = i64::MIN;
+    let mut busy = 0;
+    for (start, end) in spans {
+        busy += (end - start.max(covered_to)).max(0);
+        covered_to = covered_to.max(end);
+    }
+    busy
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,6 +655,21 @@ mod tests {
         let s = sample_schedule();
         let m1 = s.assignments_for_resource("M1");
         assert_eq!(m1.len(), 2); // O1 and O3
+    }
+
+    #[test]
+    fn a_resource_is_busy_once_however_much_runs_on_it() {
+        let mut s = Schedule::new();
+        for (id, start, end) in [
+            ("A", 0, 600),
+            ("B", 0, 600),
+            ("C", 500, 800),
+            ("D", 900, 1_000),
+        ] {
+            s.add_assignment(Assignment::new(id, id, "M1", start, end));
+        }
+        assert_eq!(s.resource_utilization("M1", 1_000), Some(0.9));
+        assert_eq!(s.all_utilizations()["M1"], 0.9);
     }
 
     #[test]
