@@ -8,6 +8,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+## [0.43.0] - 2027-01-01
+
 ### Changed
 
 - The local search of the genetic algorithm works on every late task when tardiness has a weight, not only on the chain
