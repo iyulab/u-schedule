@@ -793,7 +793,10 @@ impl SimpleScheduler {
     /// `activity`: the ones it holds, and the candidates with a transition
     /// matrix. A booking only takes time from a resource, so a candidate the
     /// offer passed over can only get later — except that a matrix charges a
-    /// set-up from the category booked last, which a booking changes.
+    /// set-up from the category booked last, which a booking changes, and that
+    /// where two requirements may take the same resource, what the first takes
+    /// decides what the second finds: a booking that turns the first to another
+    /// resource can let both start earlier, so every candidate counts.
     fn read_by<'r>(
         &self,
         activity: &'r Activity,
@@ -801,9 +804,15 @@ impl SimpleScheduler {
         among: Among<'r>,
     ) -> Vec<&'r str> {
         let mut read: Vec<&str> = Vec::new();
+        let pools = || (0..activity.resource_requirements.len()).map(|k| &among.pools[k]);
+        let shared = pools().enumerate().any(|(k, pool)| {
+            pools()
+                .take(k)
+                .any(|earlier| pool.iter().any(|r| earlier.contains(r)))
+        });
         for r in (0..activity.resource_requirements.len()).flat_map(|k| among.accepted(k)) {
             let held = placement.selections.iter().any(|(s, _, _)| s == &r.id);
-            if held || self.transition_matrices.has_matrix(&r.id) {
+            if held || shared || self.transition_matrices.has_matrix(&r.id) {
                 for id in std::iter::once(&r.id).chain(&r.companions) {
                     if !read.contains(&id.as_str()) {
                         read.push(id);

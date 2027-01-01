@@ -19,6 +19,9 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 - WebAssembly: an array where an object belongs (`run_schedule([jobs])`, `jobs: [["a", 5]]`) was read as the object's fields in order; it is refused
   (`malformed_input`, at its position).
+- An activity that is placed in full (with a transition matrix, split, or its own calendar, for instance) and two of whose
+  requirements may take the same resource kept an offer that a later booking could have made earlier; the offer is now made
+  again. Schedules change only for such activities.
 
 ## [0.43.0] - 2027-01-01
 
