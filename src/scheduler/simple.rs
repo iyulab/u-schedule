@@ -570,6 +570,7 @@ impl SimpleScheduler {
             asks.sort_unstable();
             std::mem::swap(&mut asks, &mut asked);
             asks.clear();
+            let passed = settled.len();
             for &i in &asked {
                 let task = &tasks[i];
                 (starts[i], stale[i]) = (NO_OFFER, false);
@@ -705,6 +706,11 @@ impl SimpleScheduler {
                         }
                     }
                 }
+            }
+            // A task may wait for what another, asked after it, went past without a booking: a
+            // step that holds no resource, a pin. It is asked again before anything is decided.
+            if !asks.is_empty() && settled.len() > passed {
+                continue;
             }
             if !any_loads {
                 // Non-delay: decide at the earliest start, among what can start then.
@@ -2401,6 +2407,41 @@ mod tests {
                     ResourceRequirement::new("Machine").with_candidates(vec![machine.into()]),
                 ),
         )
+    }
+
+    /// An activity that waits for one that holds no resource is placed once that one has run,
+    /// whichever of their tasks is listed first.
+    #[test]
+    fn a_wait_for_a_step_without_resources_does_not_depend_on_the_order_of_tasks() {
+        let after = Task::new("after").with_activity(
+            Activity::new("a", "after", 0)
+                .with_process_time(10)
+                .with_requirement(ResourceRequirement::new("Machine"))
+                .with_predecessor("b"),
+        );
+        let before =
+            Task::new("before").with_activity(Activity::new("b", "before", 0).with_process_time(5));
+        // Starts when `a` could: decided before `a` is asked again, it would take the machine.
+        let other = Task::new("other").with_release_time(5).with_activity(
+            Activity::new("c", "other", 0)
+                .with_process_time(10)
+                .with_requirement(ResourceRequirement::new("Machine")),
+        );
+        let after = after.with_priority(1);
+        for tasks in [
+            vec![after.clone(), before.clone(), other.clone()],
+            vec![before, after, other],
+        ] {
+            let problem =
+                Problem::new(tasks, vec![Resource::new("M", "Machine")]).expect("a valid problem");
+            let schedule = SimpleScheduler::new().schedule(&problem, 0);
+            let starts: Vec<(&str, i64)> = schedule
+                .assignments
+                .iter()
+                .map(|a| (a.activity_id.as_str(), a.start_ms))
+                .collect();
+            assert_eq!(starts, [("a", 5), ("c", 15)], "{:?}", schedule.violations);
+        }
     }
 
     #[test]

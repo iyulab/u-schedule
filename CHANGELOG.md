@@ -14,6 +14,12 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
   search tries 2.0 to 2.3 times as many schedules in the same time (`examples/dispatch_speed.rs`). A search looks a problem up once, not
   once per schedule, keeps only the ends its cost is made of, and asks an activity again only when it may be the next to start.
 
+### Fixed
+
+- `SimpleScheduler` and `DispatchSearch`: an activity whose predecessor holds no resource (or is pinned) and belongs to a task listed later was
+  offered one decision late, and left unplaced where nothing else was waiting. It now competes as soon as that predecessor has run, in
+  whichever order the tasks are listed.
+
 ## [0.44.0] - 2027-01-01
 
 ### Added
