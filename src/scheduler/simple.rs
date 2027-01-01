@@ -402,26 +402,28 @@ impl SimpleScheduler {
         // step is left unplaced.
         let mut previous: Vec<Option<(i64, i64)>> = vec![None; tasks.len()];
 
-        // The resources each activity may run on, by task and step, as sets
-        // of resource positions (WINQ asks whether two of them meet).
+        // The resources each requirement accepts, by task and step, read once from the names it
+        // lists; and the ones each activity may run on, as sets (WINQ asks whether two meet).
         let position: HashMap<&str, usize> = resources
             .iter()
             .enumerate()
             .map(|(k, r)| (r.id.as_str(), k))
             .collect();
-        let eligible: Vec<Vec<ResourceSet>> = tasks
+        let pools: Vec<Vec<Vec<Vec<usize>>>> = tasks
             .iter()
             .map(|t| {
                 t.activities
                     .iter()
-                    .map(|a| {
-                        ResourceSet::of(
-                            resources.len(),
-                            a.eligible_resources(resources)
-                                .iter()
-                                .map(|id| position[id]),
-                        )
-                    })
+                    .map(|a| pools_of(a, resources, &position))
+                    .collect()
+            })
+            .collect();
+        let eligible: Vec<Vec<ResourceSet>> = pools
+            .iter()
+            .map(|steps| {
+                steps
+                    .iter()
+                    .map(|pools| ResourceSet::of(resources.len(), pools.iter().flatten().copied()))
                     .collect()
             })
             .collect();
@@ -569,6 +571,10 @@ impl SimpleScheduler {
                         cursor[i] += 1;
                         continue;
                     }
+                    let among = Among {
+                        resources,
+                        pools: &pools[i][cursor[i]],
+                    };
                     if let Some(cheap) = cheap
                         .as_ref()
                         .filter(|c| finish_floor.is_none() && !c.moves_from(&came_from[i]))
@@ -581,12 +587,12 @@ impl SimpleScheduler {
                                 activity,
                                 own,
                                 &timelines,
-                                resources,
+                                among,
                                 &mut books,
                                 ready[i],
                             )
                         } else {
-                            cheap.start(activity, own, &timelines, resources, ready[i])
+                            cheap.start(activity, own, &timelines, among, ready[i])
                         };
                         match found {
                             Start::At(start) => {
@@ -609,13 +615,13 @@ impl SimpleScheduler {
                         &timelines,
                         own.get(activity.id.as_str()),
                         &last_run,
-                        resources,
+                        among,
                         ready[i],
                         &came_from[i],
                         finish_floor,
                     ) {
                         Some(placement) => {
-                            let read = self.read_by(activity, &placement, resources);
+                            let read = self.read_by(activity, &placement, among);
                             offers.push((i, placement.start_ms));
                             kept[i] = Some((placement, read));
                             break;
@@ -697,7 +703,10 @@ impl SimpleScheduler {
                             &timelines,
                             own.get(activity.id.as_str()),
                             &last_run,
-                            resources,
+                            Among {
+                                resources,
+                                pools: &pools[i][cursor[i]],
+                            },
                             ready[i],
                             &came_from[i],
                             None,
@@ -789,14 +798,10 @@ impl SimpleScheduler {
         &self,
         activity: &'r Activity,
         placement: &Placement,
-        resources: &'r [Resource],
+        among: Among<'r>,
     ) -> Vec<&'r str> {
         let mut read: Vec<&str> = Vec::new();
-        for r in activity
-            .resource_requirements
-            .iter()
-            .flat_map(|req| req.eligible(resources))
-        {
+        for r in (0..activity.resource_requirements.len()).flat_map(|k| among.accepted(k)) {
             let held = placement.selections.iter().any(|(s, _, _)| s == &r.id);
             if held || self.transition_matrices.has_matrix(&r.id) {
                 for id in std::iter::once(&r.id).chain(&r.companions) {
@@ -822,14 +827,14 @@ impl SimpleScheduler {
         timelines: &HashMap<String, ResourceTimeline>,
         own: Option<&ResourceTimeline>,
         last_run: &LastRun,
-        resources: &[Resource],
+        among: Among,
         ready: i64,
         came_from: &[String],
         finish_floor: Option<i64>,
     ) -> Option<Placement> {
         let place = |ready: i64| {
             self.place_pieces(
-                activity, task, timelines, own, last_run, resources, ready, came_from,
+                activity, task, timelines, own, last_run, among, ready, came_from,
             )
         };
         let placement = place(ready)?;
@@ -845,7 +850,7 @@ impl SimpleScheduler {
                 .map(|(rid, _, _)| rid.as_str())
                 .collect();
             let transport = transport_between(
-                |id| resources.iter().find(|r| r.id == id),
+                |id| among.resources.iter().find(|r| r.id == id),
                 came_from.iter().map(String::as_str),
                 &to,
             );
@@ -888,12 +893,12 @@ impl SimpleScheduler {
         timelines: &HashMap<String, ResourceTimeline>,
         own: Option<&ResourceTimeline>,
         last_run: &LastRun,
-        resources: &[Resource],
+        among: Among,
         ready: i64,
         came_from: &[String],
     ) -> Option<Placement> {
         let whole = self.place_activity(
-            activity, task, timelines, own, last_run, resources, ready, came_from,
+            activity, task, timelines, own, last_run, among, ready, came_from,
         );
         let work = activity.duration.process_ms;
         let Some(split) = activity.split.filter(|s| s.max_parts > 1 && work > 1) else {
@@ -909,7 +914,7 @@ impl SimpleScheduler {
             let equal: Vec<i64> = (0..k).map(|i| work / k + i64::from(i < work % k)).collect();
             let place = |works: &[i64]| {
                 self.place_parts(
-                    activity, task, timelines, own, last_run, resources, ready, came_from, works,
+                    activity, task, timelines, own, last_run, among, ready, came_from, works,
                 )
             };
             let Some(even) = place(&equal) else {
@@ -937,7 +942,7 @@ impl SimpleScheduler {
         timelines: &HashMap<String, ResourceTimeline>,
         own: Option<&ResourceTimeline>,
         last_run: &LastRun,
-        resources: &[Resource],
+        among: Among,
         ready: i64,
         came_from: &[String],
         works: &[i64],
@@ -952,7 +957,7 @@ impl SimpleScheduler {
             };
             let piece = activity.part(part);
             let at = self.place_activity(
-                &piece, task, &timelines, own, &last_run, resources, ready, came_from,
+                &piece, task, &timelines, own, &last_run, among, ready, came_from,
             )?;
             for (rid, _, usage) in &at.selections {
                 timelines
@@ -995,10 +1000,11 @@ impl SimpleScheduler {
         timelines: &HashMap<String, ResourceTimeline>,
         own: Option<&ResourceTimeline>,
         last_run: &LastRun,
-        resources: &[Resource],
+        among: Among,
         ready: i64,
         came_from: &[String],
     ) -> Option<Placement> {
+        let resources = among.resources;
         let ready = activity.release_time.map_or(ready, |r| ready.max(r));
         let lookup = |id: &str| resources.iter().find(|r| r.id == id);
         let moves = came_from
@@ -1038,9 +1044,9 @@ impl SimpleScheduler {
         for _ in 0..MAX_FIXED_POINT_ITERS {
             selections.clear();
             let mut t_next = t;
-            for req in &activity.resource_requirements {
+            for (k, req) in activity.resource_requirements.iter().enumerate() {
                 fits.clear();
-                fits.extend(req.eligible(resources).filter_map(|r| {
+                fits.extend(among.accepted(k).filter_map(|r| {
                     let rid = r.id.as_str();
                     let d = activity.duration_on([rid]);
                     let mut from = t.max(arrival(rid));
@@ -1416,6 +1422,57 @@ impl Default for SimpleScheduler {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The resources of the problem, and the ones an activity's requirements accept.
+#[derive(Clone, Copy)]
+struct Among<'a> {
+    resources: &'a [Resource],
+    /// The activity's [`pools_of`].
+    pools: &'a [Vec<usize>],
+}
+
+impl<'a> Among<'a> {
+    /// The resources the `k`-th requirement accepts, in the order declared
+    /// ([`ResourceRequirement::eligible`](crate::models::ResourceRequirement::eligible)).
+    fn accepted(&self, k: usize) -> impl Iterator<Item = &'a Resource> {
+        let resources = self.resources;
+        self.pools[k].iter().map(move |&at| &resources[at])
+    }
+}
+
+/// The positions of the resources each requirement of `activity` accepts, in
+/// order. A requirement names its candidates by id: looking them up once is
+/// the work of every offer otherwise.
+fn pools_of(
+    activity: &Activity,
+    resources: &[Resource],
+    position: &HashMap<&str, usize>,
+) -> Vec<Vec<usize>> {
+    activity
+        .resource_requirements
+        .iter()
+        .map(|req| {
+            if req.candidates.is_empty() {
+                return (0..resources.len())
+                    .filter(|&k| req.accepts(&resources[k]))
+                    .collect();
+            }
+            let mut pool: Vec<usize> = req
+                .candidates
+                .iter()
+                .filter_map(|id| position.get(id.as_str()).copied())
+                .filter(|&k| {
+                    req.required_skills
+                        .iter()
+                        .all(|s| resources[k].has_skill(s))
+                })
+                .collect();
+            pool.sort_unstable();
+            pool.dedup();
+            pool
+        })
+        .collect()
 }
 
 /// A set of resources by their position in the problem, as bits.

@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 
 use super::books::Books;
-use super::{earliest_start_on, Cheap, Start};
+use super::{earliest_start_on, Among, Cheap, Start};
 use crate::models::{Activity, Resource};
 use crate::scheduler::timeline::ResourceTimeline;
 
@@ -77,30 +77,28 @@ impl Memo {
     fn begin(
         cursor: usize,
         activity: &Activity,
-        resources: &[Resource],
+        among: Among,
         books: &mut Books,
         ready: i64,
     ) -> Option<Self> {
-        let mut used = vec![false; resources.len()];
+        let mut used = vec![false; among.resources.len()];
         let mut wants = Vec::new();
-        for req in &activity.resource_requirements {
+        for (k, req) in activity.resource_requirements.iter().enumerate() {
             if req.quantity <= 0 {
                 continue;
             }
             let mut fits = Vec::new();
-            for (position, resource) in resources.iter().enumerate() {
-                if req.accepts(resource) {
-                    if used[position] {
-                        return None;
-                    }
-                    used[position] = true;
-                    // Never asked: `at` and `version` say it has to be.
-                    fits.push(Fit {
-                        position,
-                        at: i64::MIN,
-                        version: u32::MAX,
-                    });
+            for &position in &among.pools[k] {
+                if used[position] {
+                    return None;
                 }
+                used[position] = true;
+                // Never asked: `at` and `version` say it has to be.
+                fits.push(Fit {
+                    position,
+                    at: i64::MIN,
+                    version: u32::MAX,
+                });
             }
             let quantity = req.quantity as usize;
             // A requirement of more than one unit is never a shape: a resource of one unit
@@ -192,11 +190,11 @@ impl Cheap<'_> {
         activity: &Activity,
         own: Option<&ResourceTimeline>,
         timelines: &HashMap<String, ResourceTimeline>,
-        resources: &[Resource],
+        among: Among,
         books: &mut Books,
         ready: i64,
     ) -> Start {
-        if own.is_some() || !self.plain(activity, resources) {
+        if own.is_some() || !self.plain(activity, among) {
             return Start::Declined;
         }
         let from = activity.release_time.map_or(ready, |r| ready.max(r));
@@ -205,24 +203,28 @@ impl Cheap<'_> {
         let mut fresh = false;
         let mut memo = match slot.take() {
             Some(memo) if memo.cursor == cursor => memo,
-            _ => match Memo::begin(cursor, activity, resources, books, from) {
+            _ => match Memo::begin(cursor, activity, among, books, from) {
                 Some(memo) => {
                     fresh = true;
                     memo
                 }
-                None => return self.start(activity, own, timelines, resources, ready),
+                None => return self.start(activity, own, timelines, among, ready),
             },
         };
         loop {
             if let Some(start) =
-                memo.past_the_tail(books, timelines, resources, span, self.max_passes)
+                memo.past_the_tail(books, timelines, among.resources, span, self.max_passes)
             {
                 *slot = Some(memo);
                 return Start::At(start);
             }
-            if let Some(start) =
-                self.go_on(&mut memo, activity, timelines, resources, books.versions())
-            {
+            if let Some(start) = self.go_on(
+                &mut memo,
+                activity,
+                timelines,
+                among.resources,
+                books.versions(),
+            ) {
                 *slot = Some(memo);
                 return start;
             }
@@ -233,7 +235,7 @@ impl Cheap<'_> {
                 return Start::Declined;
             }
             fresh = true;
-            memo = Memo::begin(cursor, activity, resources, books, from)
+            memo = Memo::begin(cursor, activity, among, books, from)
                 .expect("a memory that began once begins again");
         }
     }

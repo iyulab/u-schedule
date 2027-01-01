@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{earliest_start_on, SimpleScheduler, MAX_FIXED_POINT_ITERS};
+use super::{earliest_start_on, Among, SimpleScheduler, MAX_FIXED_POINT_ITERS};
 use crate::models::{Activity, Resource, TransitionMatrixCollection};
 use crate::scheduler::timeline::ResourceTimeline;
 
@@ -79,27 +79,25 @@ impl<'a> Cheap<'a> {
     }
 
     /// Whether `activity` is of the kind [`start`](Self::start) answers.
-    fn plain(&self, activity: &Activity, resources: &[Resource]) -> bool {
-        (!activity.resumable || self.holds_one(activity, resources))
+    fn plain(&self, activity: &Activity, among: Among) -> bool {
+        (!activity.resumable || self.holds_one(activity, among))
             && activity.split.is_none()
             && activity.overlap.is_none()
             && activity.resource_timings.is_empty()
             && self.matrices.is_none_or(|matrices| {
-                !activity
-                    .resource_requirements
-                    .iter()
-                    .flat_map(|req| req.eligible(resources))
+                !(0..activity.resource_requirements.len())
+                    .flat_map(|k| among.accepted(k))
                     .any(|r| matrices.has_matrix(&r.id))
             })
     }
 
     /// Whether `activity` holds a single resource, and no companion with it, wherever it runs.
-    fn holds_one(&self, activity: &Activity, resources: &[Resource]) -> bool {
+    fn holds_one(&self, activity: &Activity, among: Among) -> bool {
         let [req] = activity.resource_requirements.as_slice() else {
             return false;
         };
         req.quantity == 1
-            && (!self.companions || req.eligible(resources).all(|r| r.companions.is_empty()))
+            && (!self.companions || among.accepted(0).all(|r| r.companions.is_empty()))
     }
 
     /// The start of `activity`'s offer from `ready` on (its task's own release, and the
@@ -109,10 +107,10 @@ impl<'a> Cheap<'a> {
         activity: &Activity,
         own: Option<&ResourceTimeline>,
         timelines: &HashMap<String, ResourceTimeline>,
-        resources: &[Resource],
+        among: Among,
         ready: i64,
     ) -> Start {
-        if own.is_some() || !self.plain(activity, resources) {
+        if own.is_some() || !self.plain(activity, among) {
             return Start::Declined;
         }
         let ready = activity.release_time.map_or(ready, |r| ready.max(r));
@@ -127,12 +125,12 @@ impl<'a> Cheap<'a> {
         for _ in 0..self.max_passes {
             let mut t_next = t;
             taken.clear();
-            for req in &activity.resource_requirements {
+            for (k, req) in activity.resource_requirements.iter().enumerate() {
                 if req.quantity <= 0 {
                     continue;
                 }
                 let wanted = req.quantity as usize;
-                let fit_of = req.eligible(resources).filter_map(|r| {
+                let fit_of = among.accepted(k).filter_map(|r| {
                     let rid = r.id.as_str();
                     // What an earlier requirement of this activity takes of the resource adds.
                     let usage = req.usage
@@ -192,6 +190,58 @@ mod tests {
         ActivityDuration, Calendar, Overlap, ResourceRequirement, ResourceTiming, Split, Task,
     };
     use crate::Problem;
+
+    /// The pools of an activity, as the dispatcher finds them.
+    fn pools(activity: &Activity, resources: &[Resource]) -> Vec<Vec<usize>> {
+        let position = resources
+            .iter()
+            .enumerate()
+            .map(|(k, r)| (r.id.as_str(), k))
+            .collect();
+        super::super::pools_of(activity, resources, &position)
+    }
+
+    macro_rules! among {
+        ($activity:expr, $resources:expr) => {
+            Among {
+                resources: $resources,
+                pools: &pools($activity, $resources),
+            }
+        };
+    }
+
+    /// Looking the candidates up gives the resources the requirement accepts, in their order.
+    #[test]
+    fn a_pool_is_what_the_requirement_accepts() {
+        let mut listed = 0;
+        for seed in 0..2_000u64 {
+            let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let (mut resources, _) = world(&mut rng);
+            for r in &mut resources {
+                if rng.chance(2) {
+                    *r = r.clone().with_skill("weld");
+                }
+            }
+            let mut a = activity(&mut rng);
+            for req in &mut a.resource_requirements {
+                if rng.chance(3) {
+                    *req = req.clone().with_skill("weld");
+                }
+            }
+            let pools = pools(&a, &resources);
+            let among = Among {
+                resources: &resources,
+                pools: &pools,
+            };
+            for (k, req) in a.resource_requirements.iter().enumerate() {
+                let got: Vec<&str> = among.accepted(k).map(|r| r.id.as_str()).collect();
+                let want: Vec<&str> = req.eligible(&resources).map(|r| r.id.as_str()).collect();
+                assert_eq!(got, want, "seed {seed}: {req:?}");
+                listed += usize::from(!req.candidates.is_empty() && !want.is_empty());
+            }
+        }
+        assert!(listed > 300, "only {listed} with candidates");
+    }
 
     struct Lcg(u64);
 
@@ -319,7 +369,7 @@ mod tests {
                 timelines,
                 None,
                 &super::super::LastRun::default(),
-                resources,
+                among!(activity, resources),
                 ready,
                 &[],
             )
@@ -338,7 +388,13 @@ mod tests {
                 let activity = activity(&mut rng);
                 let ready = rng.below(7_000) as i64;
                 let want = full_start(&scheduler, &activity, &timelines, &resources, ready);
-                let got = cheap.start(&activity, None, &timelines, &resources, ready);
+                let got = cheap.start(
+                    &activity,
+                    None,
+                    &timelines,
+                    among!(&activity, &resources),
+                    ready,
+                );
                 match (got, want) {
                     (Start::At(g), Some(w)) => {
                         assert_eq!(g, w, "seed {seed}: {activity:?} ready {ready}");
@@ -394,9 +450,17 @@ mod tests {
                         }
                     }
                     for (k, (act, ready, cursor, memo)) in offers.iter_mut().enumerate() {
-                        let want = cheap.start(act, None, &timelines, &resources, *ready);
+                        let want =
+                            cheap.start(act, None, &timelines, among!(act, &resources), *ready);
                         let got = cheap.start_remembering(
-                            memo, *cursor, act, None, &timelines, &resources, &mut books, *ready,
+                            memo,
+                            *cursor,
+                            act,
+                            None,
+                            &timelines,
+                            among!(act, &resources),
+                            &mut books,
+                            *ready,
                         );
                         assert_eq!(
                             got, want,
@@ -522,9 +586,17 @@ mod tests {
                         }
                     }
                     for (k, (act, ready, cursor, memo)) in offers.iter_mut().enumerate() {
-                        let want = cheap.start(act, None, &timelines, &resources, *ready);
+                        let want =
+                            cheap.start(act, None, &timelines, among!(act, &resources), *ready);
                         let got = cheap.start_remembering(
-                            memo, *cursor, act, None, &timelines, &resources, &mut books, *ready,
+                            memo,
+                            *cursor,
+                            act,
+                            None,
+                            &timelines,
+                            among!(act, &resources),
+                            &mut books,
+                            *ready,
                         );
                         assert_eq!(
                             got, want,
@@ -610,9 +682,17 @@ mod tests {
                 let mut frontier = 0i64;
                 for round in 0..16 {
                     for (k, (act, ready, memo)) in offers.iter_mut().enumerate() {
-                        let want = cheap.start(act, None, &timelines, &resources, *ready);
+                        let want =
+                            cheap.start(act, None, &timelines, among!(act, &resources), *ready);
                         let got = cheap.start_remembering(
-                            memo, 0, act, None, &timelines, &resources, &mut books, *ready,
+                            memo,
+                            0,
+                            act,
+                            None,
+                            &timelines,
+                            among!(act, &resources),
+                            &mut books,
+                            *ready,
                         );
                         assert_eq!(
                             got, want,
@@ -1110,7 +1190,7 @@ mod tests {
         };
         let scheduler = SimpleScheduler::new();
         let cheap = Cheap::new(&scheduler, &r);
-        let ask = |a: &Activity| cheap.start(a, None, &timelines, &r, 0);
+        let ask = |a: &Activity| cheap.start(a, None, &timelines, among!(a, &r), 0);
         assert_eq!(ask(&base()), Start::At(0));
         // Resumable work is answered on one resource: on two it pauses whenever either does.
         assert_eq!(ask(&base().resumable()), Start::At(0));
@@ -1135,18 +1215,19 @@ mod tests {
         // An activity with a calendar of its own comes with its timeline.
         let own = ResourceTimeline::new(&Resource::new("own", "Machine"));
         assert_eq!(
-            cheap.start(&base(), Some(&own), &timelines, &r, 0),
+            cheap.start(&base(), Some(&own), &timelines, among!(&base(), &r), 0),
             Start::Declined
         );
         // A companion is part of the question: the start is when both are free.
         let mut with_companion = r.clone();
         with_companion[0] = Resource::new("M0", "Machine").with_companion("M1");
+        let both = base().with_requirement(ResourceRequirement::new("Machine"));
         assert_eq!(
             Cheap::new(&scheduler, &with_companion).start(
-                &base().with_requirement(ResourceRequirement::new("Machine")),
+                &both,
                 None,
                 &timelines,
-                &with_companion,
+                among!(&both, &with_companion),
                 0
             ),
             Start::At(0)
@@ -1159,7 +1240,7 @@ mod tests {
                 .with_process_time(100)
                 .with_requirement(on)
                 .resumable();
-            cheap.start(&a, None, &timelines, &with_companion, 0)
+            cheap.start(&a, None, &timelines, among!(&a, &with_companion), 0)
         };
         assert_eq!(on("M0"), Start::Declined);
         assert_eq!(on("M1"), Start::At(0));
@@ -1175,7 +1256,7 @@ mod tests {
             .with_matrix(crate::models::TransitionMatrix::new("m", "M0").with_default(50));
         let with_matrix = SimpleScheduler::new().with_transition_matrices(matrices);
         assert_eq!(
-            Cheap::new(&with_matrix, &r).start(&base(), None, &timelines, &r, 0),
+            Cheap::new(&with_matrix, &r).start(&base(), None, &timelines, among!(&base(), &r), 0),
             Start::Declined
         );
         let elsewhere = Activity::new("A", "T", 0)
@@ -1184,7 +1265,13 @@ mod tests {
                 ResourceRequirement::new("Machine").with_candidates(vec!["M1".to_string()]),
             );
         assert_eq!(
-            Cheap::new(&with_matrix, &r).start(&elsewhere, None, &timelines, &r, 0),
+            Cheap::new(&with_matrix, &r).start(
+                &elsewhere,
+                None,
+                &timelines,
+                among!(&elsewhere, &r),
+                0
+            ),
             Start::At(0)
         );
         // A calendar that cannot hold the duration is no offer, as in the full placement.
@@ -1197,7 +1284,7 @@ mod tests {
             .with_process_time(100)
             .with_requirement(ResourceRequirement::new("Short"));
         assert_eq!(
-            Cheap::new(&scheduler, &rs).start(&a, None, &tls, &rs, 0),
+            Cheap::new(&scheduler, &rs).start(&a, None, &tls, among!(&a, &rs), 0),
             Start::Never
         );
     }

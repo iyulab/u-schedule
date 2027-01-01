@@ -18,6 +18,9 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 - Dispatching placed every offer of a resumable activity in full. One that holds a single resource, without companions,
   is now asked for its start alone like other work. Schedules are the same. With 46 machines on shifts, 4,000 such
   operations are dispatched in 0.27 s instead of 2.7 s.
+- A requirement that lists its `candidates` had the names compared with every resource at every offer. They are looked up
+  once per schedule. With 15 candidates among 30 machines, 1,800 operations are dispatched in 41 ms instead of 57 ms, and
+  a list costs no more than a resource type.
 
 ## [0.42.0] - 2026-12-27
 
