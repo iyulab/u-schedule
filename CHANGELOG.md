@@ -14,10 +14,11 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
   The feasibility check reports an activity that joins a running load (`ViolationType::JoinedRunningLoad`), a load above the capacity,
   and, with `Loads::same_category`, one of several categories (`ViolationType::MixedLoad`). `SimpleScheduler` and
   `DispatchSearch` put the loads together, in the order the rule picks; `Loads::min_load` and `Loads::max_wait_ms` say how full a load is worth
-  starting and how long to wait for it. The GA decoders and the CP builder run each activity in a load of its own. An activity that is
+  starting and how long to wait for it. `DispatchSearch` also searches those two values for each such resource, within a longest wait
+  that is given, and returns them (`DispatchSearchResult::loads`, `ScenarioSearchResult::loads`). The GA decoders and the CP builder run each activity in a load of its own. An activity that is
   resumable, split or overlapping is refused where it could run in a load (`ValidationErrorKind::NotInALoad`), and so is a wait out of
   range (`ValidationErrorKind::LoadWaitOutOfRange`).
-  **Breaking** for code that builds `Resource` field by field, and for an exhaustive `match` on `ViolationType` or `ValidationErrorKind`.
+  **Breaking** for code that builds `Resource` or `DispatchSearchResult` field by field, and for an exhaustive `match` on `ViolationType` or `ValidationErrorKind`.
 
 ### Changed
 

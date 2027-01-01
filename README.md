@@ -199,6 +199,12 @@ dispatcher builds, so it keeps everything the dispatcher keeps: calendars, sever
 once, usages, companions, transport times, releases. It returns the better of the best keyed
 schedule and the scheduler's own (Hartmann 1998; Gonçalves, Resende & Mendes 2011).
 
+Where a resource runs [loads](#how-much-of-a-resource-an-activity-takes) the search also chooses how full a
+load is worth starting and how long to wait for it, one pair of values a resource. It starts from the
+values the resource gives and from starting at once, half full and full. A `max_wait_ms` that is given is
+never exceeded. The result says what it chose (`loads`, by resource id): set as the resources' `loads`, the
+dispatcher waits as the schedule found did.
+
 After 20 generations without a better schedule the population starts over: the best is kept and the
 rest drawn anew (`with_restart_after`, 0 for never). A search given minutes rather than seconds gains
 by it, provided `stagnation_limit` does not end it first -- 0 leaves the end to the generations or the

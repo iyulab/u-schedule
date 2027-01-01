@@ -16,6 +16,11 @@
 //! the best of what it saw and the scheduler's own schedule: it is never
 //! worse than dispatching alone.
 //!
+//! A resource that runs [loads](crate::models::Resource::loads) of more than
+//! one unit adds two keys: how full a load is worth starting, and how long an
+//! activity waits for it at most. A longest wait the resource gives is never
+//! exceeded; its minimum load is where the search starts from.
+//!
 //! # Reference
 //! Hartmann (1998), "A competitive genetic algorithm for resource-constrained
 //! project scheduling", *Naval Research Logistics* 45 — priority-value
@@ -23,14 +28,14 @@
 //! Resende & Mendes (2011), "A biased random-key genetic algorithm with
 //! forward-backward improvement for the RCPSP", *J. Heuristics* 17.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use u_metaheur::brkga::{BrkgaConfig, BrkgaDecoder, BrkgaRunner};
 use u_metaheur::{ConfigError, Deadline, StopReason};
 
 use super::SimpleScheduler;
-use crate::models::{Schedule, Task};
+use crate::models::{Loads, Schedule, Task};
 use crate::Problem;
 
 /// The best schedule a [`DispatchSearch`] found.
@@ -43,6 +48,10 @@ pub struct DispatchSearchResult {
     pub cost: f64,
     /// The cost of the scheduler's own schedule (its configured rules).
     pub dispatching_cost: f64,
+    /// How the schedule fills its loads, by the id of each resource that runs
+    /// them: as [`Resource::loads`](crate::models::Resource::loads) of the
+    /// problem, the scheduler waits as this schedule did.
+    pub loads: BTreeMap<String, Loads>,
     /// Generations the search ran.
     pub generations: usize,
     /// Why it stopped.
@@ -56,6 +65,9 @@ pub struct ScenarioSearchResult {
     /// The activities, the one to take first first: what
     /// [`SimpleScheduler::with_decision_order`] follows.
     pub order: Vec<String>,
+    /// How loads are filled while following it, by the id of each resource of the problem that
+    /// runs them (its [`Resource::loads`](crate::models::Resource::loads)).
+    pub loads: BTreeMap<String, Loads>,
     /// The problem itself scheduled by that order.
     pub schedule: Schedule,
     /// The mean cost of following `order` in the scenarios, each `(1 − w)` × makespan + `w` ×
@@ -134,18 +146,20 @@ impl DispatchSearch {
         let deadline = Deadline::start(self.config.time_limit_ms);
         let own = self.scheduler.schedule(problem, start_time_ms);
         let dispatching_cost = cost(&own, problem.tasks(), self.tardiness_weight);
+        let given = loads_of(problem);
         let tasks = problem.tasks();
         if tasks.len() < 2 {
             return Ok(DispatchSearchResult {
                 schedule: own,
                 cost: dispatching_cost,
                 dispatching_cost,
+                loads: given,
                 generations: 0,
                 stop_reason: StopReason::Completed,
             });
         }
         let problems = std::slice::from_ref(problem);
-        let decoder = Decoder::new(self, problems, start_time_ms, &own, tasks);
+        let decoder = Decoder::new(self, problems, start_time_ms, &own, tasks, &given);
         let mut config = self.config.clone();
         config.chromosome_length = decoder.key_count();
         config.restart_after = self.restart_after;
@@ -158,6 +172,7 @@ impl DispatchSearch {
                 schedule: own,
                 cost: dispatching_cost,
                 dispatching_cost,
+                loads: given,
                 generations: 0,
                 stop_reason: StopReason::TimeLimit,
             });
@@ -168,15 +183,16 @@ impl DispatchSearch {
             .scheduler(&found.best_keys)
             .schedule(problem, start_time_ms);
         let keyed_cost = cost(&keyed, tasks, self.tardiness_weight);
-        let (schedule, cost) = if keyed_cost < dispatching_cost {
-            (keyed, keyed_cost)
+        let (schedule, cost, loads) = if keyed_cost < dispatching_cost {
+            (keyed, keyed_cost, decoder.waits(&found.best_keys))
         } else {
-            (own, dispatching_cost)
+            (own, dispatching_cost, given)
         };
         Ok(DispatchSearchResult {
             schedule,
             cost,
             dispatching_cost,
+            loads,
             generations: found.generations,
             stop_reason: found.stop_reason,
         })
@@ -220,7 +236,15 @@ impl DispatchSearch {
             mean_cost(scheduler, scenarios, start_time_ms, self.tardiness_weight)
         };
         let dispatching_cost = mean(&self.scheduler);
-        let decoder = Decoder::new(self, scenarios, start_time_ms, &own, problem.tasks());
+        let given = loads_of(problem);
+        let decoder = Decoder::new(
+            self,
+            scenarios,
+            start_time_ms,
+            &own,
+            problem.tasks(),
+            &given,
+        );
         let own_keys = decoder.in_place(OWN_ORDER, 0.0);
         let mut config = self.config.clone();
         config.chromosome_length = decoder.key_count();
@@ -238,14 +262,19 @@ impl DispatchSearch {
         // Both are measured as they are handed out: by following the order.
         let follow = |keys: &[f64]| {
             let order = decoder.order(keys);
-            let scheduler = self.scheduler.clone().with_decision_order(order.clone());
+            let loads = decoder.waits(keys);
+            let scheduler = self
+                .scheduler
+                .clone()
+                .with_decision_order(order.clone())
+                .with_load_waits(loads.clone());
             let cost = mean(&scheduler);
-            (order, scheduler, cost)
+            (order, scheduler, cost, loads)
         };
         let own_order = follow(&own_keys);
         let own_order_cost = own_order.2;
         let found = follow(&keys);
-        let (order, scheduler, cost) = if found.2 < own_order_cost {
+        let (order, scheduler, cost, loads) = if found.2 < own_order_cost {
             found
         } else {
             own_order
@@ -253,6 +282,7 @@ impl DispatchSearch {
         Ok(ScenarioSearchResult {
             schedule: scheduler.schedule(problem, start_time_ms),
             order,
+            loads,
             cost,
             own_order_cost,
             dispatching_cost,
@@ -306,6 +336,15 @@ fn mean_cost(
     problems.iter().map(of).sum::<f64>() / problems.len() as f64
 }
 
+/// How the resources that run loads fill them, by id.
+fn loads_of(problem: &Problem) -> BTreeMap<String, Loads> {
+    problem
+        .resources()
+        .iter()
+        .filter_map(|r| Some((r.id.clone(), r.loads?)))
+        .collect()
+}
+
 /// Whether two problems have the same tasks and activities in the same order.
 fn same_work(a: &Problem, b: &Problem) -> bool {
     let ids = |t: &Task| {
@@ -335,6 +374,46 @@ const MAX_WORK_WEIGHT: f64 = 4.0;
 /// The multiples the first population tries with every task in its place.
 const FIRST_WORK_WEIGHTS: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0];
 
+/// From this wait key on a load waits until nothing more can come, where the resource gives no
+/// longest wait.
+const WAIT_FOR_ALL: f64 = 0.9;
+
+/// How full the first population's fixed chromosomes have loads start, as shares of a
+/// resource's capacity, all resources alike.
+const FIRST_FILLS: [f64; 3] = [0.0, 0.5, 1.0];
+
+/// A resource whose waiting is searched.
+struct Filled {
+    id: String,
+    capacity: i32,
+    given: Loads,
+    /// The longest wait a key stands for (ms).
+    max_wait_ms: i64,
+}
+
+impl Filled {
+    /// The keys of `min_load` and of the wait given (or for all there is to come).
+    fn keys(&self, min_load: i32) -> [f64; 2] {
+        [(f64::from(min_load) - 0.5) / f64::from(self.capacity), 1.0]
+    }
+
+    fn loads(&self, keys: &[f64]) -> Loads {
+        let min_load = 1 + (keys[0] * f64::from(self.capacity)) as i32;
+        // Short waits are told apart more finely than long ones.
+        let share = |key: f64| (key.powi(3) * self.max_wait_ms as f64).round() as i64;
+        let max_wait_ms = match self.given.max_wait_ms {
+            Some(_) => Some(share(keys[1])),
+            None if keys[1] >= WAIT_FOR_ALL => None,
+            None => Some(share(keys[1] / WAIT_FOR_ALL)),
+        };
+        Loads {
+            min_load: min_load.min(self.capacity),
+            max_wait_ms,
+            ..self.given
+        }
+    }
+}
+
 struct Decoder<'a> {
     search: &'a DispatchSearch,
     /// What a chromosome is judged on: its mean cost over these.
@@ -356,6 +435,10 @@ struct Decoder<'a> {
     /// all of them -- near the rule in a large problem, any order in a small one. Chosen by
     /// measurement on 4 to 80 tasks.
     shift_power: f64,
+    /// The resources whose waiting is searched: those that run loads of more than one unit.
+    filled: Vec<Filled>,
+    /// How every resource that runs loads is told to fill them.
+    given: BTreeMap<String, Loads>,
     /// How many of the first population's fixed chromosomes have been handed out.
     seeded: AtomicUsize,
 }
@@ -367,6 +450,7 @@ impl<'a> Decoder<'a> {
         start_time_ms: i64,
         own: &Schedule,
         tasks: &'a [Task],
+        loads: &BTreeMap<String, Loads>,
     ) -> Self {
         // The assignments stand in the order they were decided; an activity on several
         // resources, or in parts, is one decision.
@@ -405,7 +489,23 @@ impl<'a> Decoder<'a> {
                     .collect()
             })
             .collect();
+        let filled = problems[0]
+            .resources()
+            .iter()
+            .filter(|r| r.capacity > 1)
+            .filter_map(|r| {
+                let given = *loads.get(&r.id)?;
+                Some(Filled {
+                    id: r.id.clone(),
+                    capacity: r.capacity,
+                    given,
+                    max_wait_ms: given.max_wait_ms.unwrap_or(length),
+                })
+            })
+            .collect();
         Self {
+            filled,
+            given: loads.clone(),
             search,
             problems,
             start_time_ms,
@@ -417,15 +517,39 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// One key per task, then the base order's and the work weight's.
+    /// One key per task, then the base order's and the work weight's, then two per resource
+    /// whose waiting is searched.
     fn key_count(&self) -> usize {
-        self.own_order.len() + 2
+        self.own_order.len() + 2 + 2 * self.filled.len()
+    }
+
+    /// How loads are filled under `keys`, by resource id.
+    fn waits(&self, keys: &[f64]) -> BTreeMap<String, Loads> {
+        let keys = keys[self.own_order.len() + 2..].chunks(2);
+        let mut waits = self.given.clone();
+        waits.extend(
+            self.filled
+                .iter()
+                .zip(keys)
+                .map(|(filled, keys)| (filled.id.clone(), filled.loads(keys))),
+        );
+        waits
     }
 
     /// Every task in its place in the base order `base` chooses.
     fn in_place(&self, base: f64, work_weight: f64) -> Vec<f64> {
         let mut keys = vec![IN_PLACE; self.own_order.len()];
         keys.extend([base, work_weight / MAX_WORK_WEIGHT]);
+        keys.extend(self.filled.iter().flat_map(|f| f.keys(f.given.min_load)));
+        keys
+    }
+
+    /// `keys` with every load started at `fill` of its resource's capacity.
+    fn with_fill(&self, mut keys: Vec<f64>, fill: f64) -> Vec<f64> {
+        keys.truncate(self.own_order.len() + 2);
+        keys.extend(self.filled.iter().flat_map(|f| {
+            f.keys(((f64::from(f.capacity) * fill).round() as i32).clamp(1, f.capacity))
+        }));
         keys
     }
 
@@ -433,7 +557,11 @@ impl<'a> Decoder<'a> {
     /// the base order by as much, earlier below [`IN_PLACE`] and later above.
     fn scheduler(&self, keys: &[f64]) -> SimpleScheduler {
         let by_task = self.places(keys);
-        self.search.scheduler.clone().with_decision_keys(by_task)
+        let scheduler = self.search.scheduler.clone().with_decision_keys(by_task);
+        if self.filled.is_empty() {
+            return scheduler;
+        }
+        scheduler.with_load_waits(self.waits(keys))
     }
 
     /// The activities by their places under `keys`, first to last: deciding by it decides as
@@ -490,14 +618,22 @@ impl BrkgaDecoder for Decoder<'_> {
         )
     }
 
-    /// The scheduler's own order, then the slack orders of [`FIRST_WORK_WEIGHTS`]: the rest of
-    /// the first population is drawn around them.
+    /// The scheduler's own order, then the slack orders of [`FIRST_WORK_WEIGHTS`], and where
+    /// there are loads to fill both orders with each of [`FIRST_FILLS`]: the rest of the first
+    /// population is drawn.
     fn seed_chromosome<R: rand::Rng>(&self, _rng: &mut R) -> Option<Vec<f64>> {
         match self.seeded.fetch_add(1, Ordering::Relaxed) {
             0 => Some(self.in_place(OWN_ORDER, 0.0)),
-            i => FIRST_WORK_WEIGHTS
-                .get(i - 1)
-                .map(|&w| self.in_place(SLACK_ORDER, w)),
+            i if i <= FIRST_WORK_WEIGHTS.len() => {
+                Some(self.in_place(SLACK_ORDER, FIRST_WORK_WEIGHTS[i - 1]))
+            }
+            i if !self.filled.is_empty() => {
+                let k = i - 1 - FIRST_WORK_WEIGHTS.len();
+                let base = [OWN_ORDER, SLACK_ORDER][k % 2];
+                let fill = FIRST_FILLS.get(k / 2)?;
+                Some(self.with_fill(self.in_place(base, 1.0), *fill))
+            }
+            _ => None,
         }
     }
 }
@@ -576,6 +712,7 @@ mod tests {
                 0,
                 &Schedule::new(),
                 problem.tasks(),
+                &BTreeMap::new(),
             );
             let keys: Vec<f64> = (0..decoder.key_count())
                 .map(|_| next(1_000) as f64 / 1_000.0)
@@ -771,6 +908,7 @@ mod tests {
                 0,
                 &own,
                 problem.tasks(),
+                &loads_of(&problem),
             );
             let mut rng = rand::rng();
             let first = decoder
@@ -817,6 +955,7 @@ mod tests {
                 0,
                 &own,
                 problem.tasks(),
+                &loads_of(&problem),
             );
             let keyed = decoder
                 .scheduler(&decoder.in_place(SLACK_ORDER, weight))
@@ -874,6 +1013,109 @@ mod tests {
                     spans
                 };
                 assert_eq!(spans(&rest), spans(&plan));
+            }
+        }
+    }
+
+    /// Work that comes in over time to one machine that runs loads of four.
+    fn arrivals(seed: u64, loads: Loads) -> Problem {
+        let tasks = (0..16u64)
+            .map(|i| {
+                let release = (i * 7_919 + seed * 104_729) % 4_000;
+                let id = format!("T{i}");
+                Task::new(&id)
+                    .with_release_time(release as i64)
+                    .with_deadline(release as i64)
+                    .with_activity(
+                        Activity::new(format!("{id}-1"), &id, 0)
+                            .with_process_time(1_000)
+                            .with_requirement(ResourceRequirement::new("Oven")),
+                    )
+            })
+            .collect();
+        let oven = Resource::new("O", "Oven")
+            .with_capacity(4)
+            .with_loads(loads);
+        Problem::new(tasks, vec![oven]).expect("a valid problem")
+    }
+
+    /// Waiting pays here, and the search finds it: the loads it returns, given to the machine,
+    /// make the schedule again.
+    #[test]
+    fn how_long_to_wait_is_searched_and_handed_back() {
+        let mut waited = 0;
+        for seed in 1..=10 {
+            let problem = arrivals(seed, Loads::default());
+            let found = DispatchSearch::new(SimpleScheduler::new(), config())
+                .with_tardiness_weight(1.0)
+                .search(&problem, 0)
+                .expect("a valid search");
+            assert!(found.cost <= found.dispatching_cost);
+            waited += usize::from(found.loads["O"].min_load > 1);
+
+            let mut oven = problem.resources()[0].clone();
+            oven.loads = Some(found.loads["O"]);
+            let told = Problem::new(problem.tasks().to_vec(), vec![oven]).expect("still valid");
+            let again = SimpleScheduler::new()
+                .with_decision_order(found.schedule.decision_order())
+                .schedule(&told, 0);
+            assert_eq!(
+                format!("{:?}", again.assignments),
+                format!("{:?}", found.schedule.assignments)
+            );
+        }
+        assert!(waited >= 5, "waiting was chosen in {waited} of 10");
+    }
+
+    /// A longest wait that is given may be a limit of the work: the search stays within it.
+    #[test]
+    fn a_longest_wait_given_is_not_exceeded() {
+        for seed in 1..=10 {
+            let given = Loads {
+                max_wait_ms: Some(150),
+                ..Loads::default()
+            };
+            let problem = arrivals(seed, given);
+            let search =
+                DispatchSearch::new(SimpleScheduler::new(), config()).with_tardiness_weight(1.0);
+            let found = search.search(&problem, 0).expect("a valid search");
+            let across = search
+                .search_across(&problem, std::slice::from_ref(&problem), 0)
+                .expect("a valid search");
+            assert!(across.cost <= across.own_order_cost);
+            for loads in [&found.loads, &across.loads] {
+                assert!(loads["O"]
+                    .max_wait_ms
+                    .is_some_and(|w| (0..=150).contains(&w)));
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_chromosomes_say_what_was_given() {
+        for (min_load, max_wait_ms) in [(1, None), (3, Some(70)), (4, Some(0)), (2, None)] {
+            let given = Loads {
+                min_load,
+                max_wait_ms,
+                same_category: true,
+            };
+            let problem = arrivals(1, given);
+            let search = DispatchSearch::new(SimpleScheduler::new(), config());
+            let own = SimpleScheduler::new().schedule(&problem, 0);
+            let decoder = Decoder::new(
+                &search,
+                std::slice::from_ref(&problem),
+                0,
+                &own,
+                problem.tasks(),
+                &loads_of(&problem),
+            );
+            let keys = decoder.in_place(OWN_ORDER, 0.0);
+            assert_eq!(keys.len(), decoder.key_count());
+            assert_eq!(decoder.waits(&keys)["O"], given);
+            for (fill, want) in [(0.0, 1), (0.5, 2), (1.0, 4)] {
+                let filled = decoder.with_fill(keys.clone(), fill);
+                assert_eq!(decoder.waits(&filled)["O"].min_load, want);
             }
         }
     }
@@ -983,6 +1225,7 @@ mod tests {
                 0,
                 &own,
                 problem.tasks(),
+                &loads_of(&problem),
             );
             let mut x = seed;
             let keys: Vec<f64> = (0..decoder.key_count())

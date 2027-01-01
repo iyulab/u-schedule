@@ -45,7 +45,7 @@
 //! rules.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::timeline::ResourceTimeline;
 use crate::dispatching::policy::SharedPolicy;
@@ -54,7 +54,7 @@ use crate::dispatching::{
     DEFAULT_EPSILON,
 };
 use crate::models::{
-    transport_between, Activity, Assignment, Part, Resource, Schedule, Task, TimeOnlySpan,
+    transport_between, Activity, Assignment, Loads, Part, Resource, Schedule, Task, TimeOnlySpan,
     TransitionMatrixCollection,
 };
 use crate::Problem;
@@ -151,6 +151,8 @@ pub struct SimpleScheduler {
     transition_matrices: TransitionMatrixCollection,
     rules: Rules,
     fixed: Vec<Assignment>,
+    /// How full loads are started, by resource id, in place of what the resource says.
+    load_waits: BTreeMap<String, Loads>,
     /// Whether an offer's start is found without placing the activity
     /// ([`proposal`]) where that is exact. Off only in tests, as the reference the
     /// dispatcher must agree with.
@@ -201,6 +203,7 @@ impl SimpleScheduler {
             transition_matrices: TransitionMatrixCollection::new(),
             rules: Rules::Priority,
             fixed: Vec::new(),
+            load_waits: BTreeMap::new(),
             cheap_offers: true,
             offer_memos: true,
         }
@@ -220,6 +223,13 @@ impl SimpleScheduler {
     /// over orders does at every decision of every schedule it tries.
     pub(crate) fn with_decision_keys(mut self, keys: Vec<Vec<f64>>) -> Self {
         self.rules = Rules::Keys(keys);
+        self
+    }
+
+    /// Fills the loads of the resources named as given here, not as
+    /// [`Resource::loads`] says: what a search over the waiting does at every schedule it tries.
+    pub(crate) fn with_load_waits(mut self, waits: BTreeMap<String, Loads>) -> Self {
+        self.load_waits = waits;
         self
     }
 
@@ -869,7 +879,12 @@ impl SimpleScheduler {
                                 open.retain(|&k| at_start[k].0 != next);
                                 full |= load.join(&asking(next)) == Joined::NoRoom;
                             }
-                            let rules = resources[on].loads.expect("a load runs on it");
+                            let rules = self
+                                .load_waits
+                                .get(&resources[on].id)
+                                .copied()
+                                .or(resources[on].loads)
+                                .expect("a load runs on it");
                             let waited_to = |i: usize| {
                                 rules
                                     .max_wait_ms
@@ -1549,6 +1564,7 @@ impl SimpleScheduler {
     /// `Precedence` breaches are reported in `Schedule::violations`.
     pub fn schedule_request(&self, request: &ScheduleRequest) -> Schedule {
         let scheduler = Self {
+            load_waits: self.load_waits.clone(),
             transition_matrices: request.transition_matrices.clone(),
             rules: self.rules.clone(),
             fixed: self.fixed.clone(),
