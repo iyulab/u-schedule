@@ -8,6 +8,11 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Changed
+
+- The documentation of `Resource::capacity` and the solver enforcement matrix say that loads which start and end together (an oven,
+  a centrifuge) are not modelled, and that the feasibility check does not report an activity that joins a running one.
+
 ## [0.43.0] - 2027-01-01
 
 ### Changed

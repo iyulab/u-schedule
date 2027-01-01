@@ -504,6 +504,13 @@ requirement takes. `SimpleScheduler` and the feasibility check read usages;
 the GA decoders and the CP builder hold each resource for one activity at a
 time, so their schedules stay within any capacity without sharing it.
 
+The places of a capacity are independent: activities enter and leave one at a
+time. A machine that takes a **load** — an oven, a centrifuge, a steriliser,
+where everything starts and ends together and nothing joins while it runs — is
+not modelled. An activity may be placed beside one already running there, and
+neither the feasibility check nor `Schedule::is_valid()` reports it. With
+capacity 1 the plan can be run on such a machine, one activity per load.
+
 ### Moving work between resources
 
 Work can take time to move from one resource to another — between machines

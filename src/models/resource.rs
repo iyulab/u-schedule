@@ -30,7 +30,9 @@ pub struct Resource {
     /// [`resource_type`](super::ResourceRequirement::resource_type) (exact,
     /// case-sensitive comparison).
     pub resource_type: String,
-    /// Number of units available simultaneously (default: 1).
+    /// Number of units available simultaneously (default: 1). They are
+    /// independent: an activity may start while another runs. A machine that
+    /// runs a load together (an oven, a centrifuge) is not modelled by it.
     pub capacity: i32,
     /// Availability schedule.
     pub calendar: Option<Calendar>,
