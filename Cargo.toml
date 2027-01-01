@@ -1,6 +1,6 @@
 [package]
 name = "u-schedule"
-version = "0.43.0"
+version = "0.44.0"
 rust-version = "1.87"
 edition = "2021"
 authors = ["iyulab"]

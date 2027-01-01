@@ -8,6 +8,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+## [0.44.0] - 2027-01-01
+
 ### Added
 
 - `Resource::loads`: a machine whose activities start and end together and that nothing joins while it runs (an oven, a centrifuge).
