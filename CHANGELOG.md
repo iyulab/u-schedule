@@ -12,6 +12,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 - The documentation of `Resource::capacity` and the solver enforcement matrix say that loads which start and end together (an oven,
   a centrifuge) are not modelled, and that the feasibility check does not report an activity that joins a running one.
+- **Breaking**: built on u-metaheur 0.23, whose `BrkgaConfig` a `DispatchSearch` takes. Code that builds one with u-metaheur itself needs
+  u-metaheur 0.23.
 
 ### Fixed
 
