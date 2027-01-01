@@ -116,6 +116,11 @@ e = refusal(() => m.run_schedule({ jobs: [{ id: 'a', processing_time: null }], c
 ok(isRefusal(e, 'malformed_input') && e.parameter === 'jobs[0].processing_time', `a null time is not read as 0: ${show(e)}`)
 e = refusal(() => m.run_schedule({ jobs: [{ id: 'a', processing_time: 1 }, { id: 'a', processing_time: 2 }], config: { rule: 'FCFS' } }))
 ok(isRefusal(e, 'duplicate_id') && e.entity === 'job' && e.id === 'a' && e.first === 0 && e.second === 1, `a repeated job id: ${show(e)}`)
+// An array is not read as an object whose fields come in order.
+e = refusal(() => m.run_schedule([jobs]))
+ok(isRefusal(e, 'malformed_input'), `an array as a request: ${show(e)}`)
+e = refusal(() => m.run_schedule({ jobs: [['a', 5]] }))
+ok(isRefusal(e, 'malformed_input') && e.parameter === 'jobs' && e.index === 0, `an array as a job: ${show(e)}`)
 e = refusal(() => m.run_schedule(JSON.stringify({ jobs })))
 ok(isRefusal(e, 'malformed_input'), `a JSON string: ${show(e)}`)
 e = refusal(() => m.run_schedule({ jobs, config: { rule: 'FCFS', no_such_option: 1 } }))

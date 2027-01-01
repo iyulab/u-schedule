@@ -789,7 +789,7 @@ fn from_json<T: serde::de::DeserializeOwned>(
     arg: Arg,
 ) -> Result<T, WireError> {
     let param = arg.name();
-    serde_path_to_error::deserialize(json).map_err(|e| {
+    serde_path_to_error::deserialize(crate::objects_only::ObjectsOnly(json)).map_err(|e| {
         let (parameter, index) = failure_site(arg, e.path());
         let mut err =
             WireError::malformed_input(&parameter, format!("{param}: {}: {}", e.path(), e.inner()));
