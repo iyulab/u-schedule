@@ -46,7 +46,9 @@
 //! assignments with one start and one end are a load: their usages together
 //! stay within its capacity, no other load runs meanwhile, and with
 //! [`same_category`](crate::models::Loads::same_category) their tasks share one
-//! category (an external booking has none to compare).
+//! category (an external booking has none to compare). A
+//! [companion](crate::models::Resource::companions) of the resource is held
+//! once by the whole load.
 //!
 //! Not checked (documented gap): `Constraint::TransitionCost` (needs
 //! sequence semantics), and so whether an assignment's recorded setup is the
@@ -601,6 +603,17 @@ fn check_capacity(
     // external booking, one unit.
     // By resource id: the violations come out in one order, whatever the hasher.
     let mut by_resource: BTreeMap<&str, Vec<Held>> = BTreeMap::new();
+    // What a resource that runs loads holds as its companion is held by the load: once,
+    // however many activities are in it.
+    let mut loads_of: HashMap<&str, Vec<&Resource>> = HashMap::new();
+    for a in &schedule.assignments {
+        if let Some(&r) = res_by_id.get(a.resource_id.as_str()) {
+            if r.loads.is_some() && !r.companions.is_empty() {
+                loads_of.entry(a.activity_id.as_str()).or_default().push(r);
+            }
+        }
+    }
+    let mut by_load: HashMap<(&str, &str, i64, i64), usize> = HashMap::new();
     for a in &schedule.assignments {
         let usage = match (
             activities.get(a.activity_id.as_str()),
@@ -609,18 +622,28 @@ fn check_capacity(
             (Some((_, activity)), Some(resource)) => activity.usage_on(resource),
             _ => 1,
         };
-        by_resource
-            .entry(a.resource_id.as_str())
-            .or_default()
-            .push(Held {
-                start_ms: a.start_ms,
-                end_ms: a.end_ms,
-                usage,
-                activity_id: a.activity_id.as_str(),
-                category: activities
-                    .get(a.activity_id.as_str())
-                    .map(|(task, _)| task.category.as_str()),
-            });
+        let holds = by_resource.entry(a.resource_id.as_str()).or_default();
+        let load = loads_of
+            .get(a.activity_id.as_str())
+            .and_then(|on| on.iter().find(|r| r.companions.contains(&a.resource_id)));
+        if let Some(r) = load {
+            let key = (a.resource_id.as_str(), r.id.as_str(), a.start_ms, a.end_ms);
+            if let Some(&at) = by_load.get(&key) {
+                let hold: &mut Held = &mut holds[at];
+                hold.usage = hold.usage.max(usage);
+                continue;
+            }
+            by_load.insert(key, holds.len());
+        }
+        holds.push(Held {
+            start_ms: a.start_ms,
+            end_ms: a.end_ms,
+            usage,
+            activity_id: a.activity_id.as_str(),
+            category: activities
+                .get(a.activity_id.as_str())
+                .map(|(task, _)| task.category.as_str()),
+        });
     }
     for (rid, mut intervals) in by_resource {
         let base = res_by_id.get(rid).map_or(1, |r| r.capacity.max(1));
@@ -1787,6 +1810,7 @@ mod tests {
     fn a_load_of_one_category_takes_no_other() {
         let apart = Loads {
             same_category: true,
+            ..Loads::default()
         };
         let none: [(ViolationType, String); 0] = [];
         assert_eq!(in_the_oven(apart, &[("A1", 0, 100), ("A2", 0, 100)]), none);

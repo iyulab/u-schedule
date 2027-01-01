@@ -1,7 +1,7 @@
 //! Capacity- and calendar-aware booking ledger for a single resource.
 //!
 //! A resource that runs [loads](Resource::loads) is booked whole: the
-//! dispatcher gives every activity a load of its own.
+//! dispatcher puts a load together before it books it.
 //!
 //! Backbone of the enforcing scheduler: answers "when can a duration-d
 //! interval start on this resource, at or after t?" honoring the

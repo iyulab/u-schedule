@@ -297,7 +297,12 @@ mod tests {
                 if rng.chance(4) {
                     r = r.with_capacity(2 + rng.below(2) as i32);
                     if rng.chance(2) {
-                        r = r.with_loads(crate::models::Loads::default());
+                        let places = r.capacity as u64;
+                        r = r.with_loads(crate::models::Loads {
+                            same_category: rng.chance(3),
+                            min_load: 1 + rng.below(places) as i32,
+                            max_wait_ms: rng.chance(2).then(|| rng.below(20) as i64 * 50),
+                        });
                     }
                 }
                 if rng.chance(4) {
@@ -975,7 +980,7 @@ mod tests {
     #[test]
     fn the_dispatcher_with_cheap_offers_schedules_what_the_reference_does() {
         let mut valid = 0;
-        let mut with_loads = 0;
+        let (mut with_loads, mut shared, mut replayed) = (0, 0, 0);
         for seed in 0..260u64 {
             let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let Some((problem, matrix)) = problem(&mut rng) else {
@@ -999,9 +1004,44 @@ mod tests {
                     "seed {seed} rule {rule}: {:?}",
                     now.violations
                 );
+                if problem.resources().iter().all(|r| r.loads.is_none()) {
+                    continue;
+                }
+                let mut runs: Vec<(&str, i64)> = now
+                    .assignments
+                    .iter()
+                    .filter(|a| {
+                        let on = problem.resources().iter().find(|r| r.id == a.resource_id);
+                        on.is_some_and(|r| r.loads.is_some())
+                    })
+                    .map(|a| (a.resource_id.as_str(), a.start_ms))
+                    .collect();
+                let activities = runs.len();
+                runs.sort_unstable();
+                runs.dedup();
+                shared += activities - runs.len();
+                let again = dispatcher(rule, matrix, false)
+                    .with_decision_order(now.decision_order())
+                    .schedule(&problem, 0);
+                assert!(again.violations.iter().all(|v| !matches!(
+                    v.violation_type,
+                    ViolationType::JoinedRunningLoad | ViolationType::MixedLoad
+                )));
+                // An order does not say what waited for a load to fill.
+                let waits = |r: &Resource| r.loads.is_some_and(|l| l.min_load > 1);
+                if !problem.resources().iter().any(waits) {
+                    assert_eq!(
+                        format!("{:?}", again.assignments),
+                        format!("{:?}", now.assignments),
+                        "seed {seed} rule {rule}"
+                    );
+                    replayed += 1;
+                }
             }
         }
         assert!(with_loads > 20, "only {with_loads} problems with loads");
+        assert!(shared > 100, "only {shared} activities joined a load");
+        assert!(replayed > 40, "only {replayed} plans replayed");
         assert!(valid > 200, "only {valid} of 260 problems were valid");
     }
 

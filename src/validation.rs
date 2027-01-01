@@ -194,6 +194,21 @@ pub enum ValidationErrorKind {
         /// The capacity it declares.
         capacity: i32,
     },
+    /// How a resource's [`loads`](crate::models::Resource::loads) wait is out
+    /// of range: a minimum load below 1 or above the capacity (it could never
+    /// be reached), or a negative longest wait.
+    LoadWaitOutOfRange {
+        /// The resource.
+        resource: String,
+        /// `"min_load"` or `"max_wait_ms"`.
+        parameter: &'static str,
+        /// The value it declares.
+        got: i64,
+        /// The least it may be.
+        min: i64,
+        /// The most it may be, if it has an upper end.
+        max: Option<i64>,
+    },
     /// A resource calendar's availability window or blocked period starts
     /// after it ends. Such a period contains no instant, so it used to be
     /// skipped without a word: a reversed window made the resource silently
@@ -311,6 +326,7 @@ impl ValidationErrorKind {
             | ValidationErrorKind::NegativeDuration { .. }
             | ValidationErrorKind::SpeedOutOfRange { .. }
             | ValidationErrorKind::CapacityOutOfRange { .. }
+            | ValidationErrorKind::LoadWaitOutOfRange { .. }
             | ValidationErrorKind::UsageOutOfRange { .. }
             | ValidationErrorKind::NegativeTransport { .. }
             | ValidationErrorKind::OverlapShareOutOfRange { .. }
@@ -435,6 +451,20 @@ impl ValidationError {
             ValidationErrorKind::CapacityOutOfRange { resource, capacity } => format!(
                 "Resource '{resource}' has capacity {capacity}; a capacity must be at least 1"
             ),
+            ValidationErrorKind::LoadWaitOutOfRange {
+                resource,
+                parameter,
+                got,
+                min,
+                max,
+            } => match max {
+                Some(max) => format!(
+                    "Resource '{resource}' has loads.{parameter} {got}; it must be from {min} to {max}"
+                ),
+                None => format!(
+                    "Resource '{resource}' has loads.{parameter} {got}; it must be at least {min}"
+                ),
+            },
             ValidationErrorKind::ReversedCalendarPeriod {
                 resource,
                 period,
@@ -516,6 +546,8 @@ fn reversed_periods(
 /// 19. No activity that is resumable, split or overlapping the step before it
 ///     could run on a resource that runs loads; nor could the step an
 ///     overlapping one follows
+/// 20. Every `loads` has a `min_load` from 1 to the resource's capacity and a
+///     `max_wait_ms >= 0`
 ///
 /// # Returns
 /// `Ok(())` if all checks pass, `Err(errors)` with all detected issues.
@@ -532,6 +564,26 @@ pub fn validate_input(tasks: &[Task], resources: &[Resource]) -> ValidationResul
                     capacity: r.capacity,
                 },
             ));
+        }
+        if let Some(loads) = &r.loads {
+            let (least, most) = (i64::from(loads.min_load), i64::from(r.capacity));
+            let wait = loads.max_wait_ms.unwrap_or(0);
+            for (parameter, got, min, max) in [
+                ("min_load", least, 1, Some(most)),
+                ("max_wait_ms", wait, 0, None),
+            ] {
+                if r.capacity >= 1 && (got < min || max.is_some_and(|max| got > max)) {
+                    errors.push(ValidationError::new(
+                        ValidationErrorKind::LoadWaitOutOfRange {
+                            resource: r.id.clone(),
+                            parameter,
+                            got,
+                            min,
+                            max,
+                        },
+                    ));
+                }
+            }
         }
         if let Some(cal) = &r.calendar {
             for (period, index, w) in reversed_periods(cal) {
@@ -1330,6 +1382,36 @@ mod tests {
             )),
             ["parameter_out_of_range"]
         );
+    }
+
+    #[test]
+    fn a_load_waits_for_what_it_can_hold() {
+        use crate::models::Loads;
+        let refused = |min_load: i32, max_wait_ms: Option<i64>| -> Vec<(&'static str, i64)> {
+            let oven = Resource::new("OVEN", "Oven")
+                .with_capacity(4)
+                .with_loads(Loads {
+                    min_load,
+                    max_wait_ms,
+                    ..Loads::default()
+                });
+            match validate_input(&[], &[oven]) {
+                Ok(()) => Vec::new(),
+                Err(errors) => errors
+                    .into_iter()
+                    .map(|e| match e.kind {
+                        ValidationErrorKind::LoadWaitOutOfRange { parameter, got, .. } => {
+                            (parameter, got)
+                        }
+                        other => panic!("{other:?}"),
+                    })
+                    .collect(),
+            }
+        };
+        assert_eq!(refused(1, None), []);
+        assert_eq!(refused(4, Some(0)), []);
+        assert_eq!(refused(0, None), [("min_load", 0)]);
+        assert_eq!(refused(5, Some(-1)), [("min_load", 5), ("max_wait_ms", -1)]);
     }
 
     #[test]

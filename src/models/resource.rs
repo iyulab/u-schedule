@@ -72,12 +72,36 @@ pub struct Resource {
 }
 
 /// How a resource that runs [`loads`](Resource::loads) fills them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The checker reads what a load may hold; how long a load waits to be filled
+/// is for the dispatcher, which starts one as soon as it holds
+/// [`min_load`](Self::min_load) units, its first activity has waited
+/// [`max_wait_ms`](Self::max_wait_ms), or nothing more can come. The defaults
+/// start with what is there. A minimum load is the rule of Neuts (1967), "A
+/// general class of bulk queues with Poisson input".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Loads {
     /// A load holds only tasks of one [`category`](super::Task::category) (the
     /// same recipe, temperature or rotor). Default: any may share it.
     pub same_category: bool,
+    /// Units a load is worth starting with, from 1 (the default: whatever is
+    /// there) to the resource's capacity.
+    pub min_load: i32,
+    /// How long an activity waits at most for the load to reach
+    /// [`min_load`](Self::min_load), from when its work is ready (ms). `None`
+    /// (the default): until nothing more can come.
+    pub max_wait_ms: Option<i64>,
+}
+
+impl Default for Loads {
+    fn default() -> Self {
+        Self {
+            same_category: false,
+            min_load: 1,
+            max_wait_ms: None,
+        }
+    }
 }
 
 impl Resource {

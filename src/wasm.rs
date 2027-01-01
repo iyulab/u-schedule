@@ -581,6 +581,16 @@ fn finding_fields(kind: &ValidationErrorKind) -> serde_json::Value {
             "parameter": "capacity", "resource": resource, "min": 1.0, "max": null,
             "got": capacity,
         }),
+        ValidationErrorKind::LoadWaitOutOfRange {
+            resource,
+            parameter,
+            got,
+            min,
+            max,
+        } => json!({
+            "parameter": format!("loads.{parameter}"), "resource": resource, "min": min, "max": max,
+            "got": got,
+        }),
         ValidationErrorKind::TardinessWeightOutOfRange { weight } => json!({
             "parameter": "ga_config.tardiness_weight", "min": 0.0, "max": 1.0, "got": weight,
         }),

@@ -18,7 +18,9 @@
 //!    each task's imminent activity, work left, arrival in the queue, the
 //!    queue at its next resource, the average imminent operation of the
 //!    competitors, and planned resource utilization.
-//! 4. The pick is booked, and the step repeats until no activity is left.
+//! 4. The pick is booked, and the step repeats until no activity is left. On a
+//!    resource that runs [loads](crate::models::Resource::loads) the pick opens
+//!    one and the others that could start with it join, in the rule's order.
 //!
 //! An activity that holds no resource takes its time as soon as its task
 //! reaches it — within its own [calendar](crate::models::Activity::calendar),
@@ -26,7 +28,8 @@
 //! for nothing.
 //!
 //! A resource never idles while work it can start waits — no slot is held
-//! for a task that arrives later, however much the rule prefers it. On
+//! for a task that arrives later, however much the rule prefers it; only a
+//! load below its [minimum](crate::models::Loads::min_load) waits. On
 //! Taillard's job-shop instances this beats holding slots (active,
 //! Giffler–Thompson schedules) for every rule measured; see
 //! `examples/taillard.rs`.
@@ -56,8 +59,10 @@ use crate::models::{
 };
 use crate::Problem;
 
+mod loads;
 mod proposal;
 
+use loads::{Asking, Hold, Joined, Load};
 use proposal::{Books, Cheap, Memo, Start};
 
 /// Safety bound for the serial-SGS fixed-point search.
@@ -240,7 +245,9 @@ impl SimpleScheduler {
     /// [`Schedule::decision_order`] of a plan, to follow that plan's decisions rather than its
     /// clock. On the same problem from the same start it gives the same schedule; once times
     /// have moved, or some of the work is pinned ([`with_fixed_assignments`](Self::with_fixed_assignments)),
-    /// it is the plan's order carried on from there.
+    /// it is the plan's order carried on from there. So it is where a load waits to fill
+    /// ([`Loads::min_load`](crate::models::Loads::min_load)): the order says who went first, not
+    /// who waited, and work that holds other resources with the load can go another way.
     ///
     /// An activity the order does not name comes after all it does (ties: input order), and an
     /// id that is not in the problem is passed over, so the order of a whole plan serves what is
@@ -491,6 +498,75 @@ impl SimpleScheduler {
         // waiting for ever.
         let mut settled: HashMap<&str, Option<i64>> = HashMap::new();
 
+        // The task a decision among `conflict` (positions in `offers`) goes to.
+        let decide = |conflict: &[usize],
+                      offers: &[(usize, i64)],
+                      timelines: &HashMap<String, ResourceTimeline>,
+                      cursor: &[usize],
+                      ready: &[i64]| {
+            let context = decision_context(
+                fields,
+                tasks,
+                &eligible,
+                timelines,
+                &fixed_by_activity,
+                cursor,
+                ready,
+                offers,
+                conflict,
+                start_time_ms,
+            );
+            let candidates: Vec<usize> = conflict.iter().map(|&k| offers[k].0).collect();
+            if let Some(keys) = keys {
+                return lowest_key(keys, &candidates, cursor);
+            }
+            let per_decision;
+            let engine = match &self.rules {
+                Rules::Priority => &by_priority,
+                Rules::Engine(engine) => engine,
+                Rules::Policy(policy) => {
+                    let waiting: Vec<usize> = offers.iter().map(|(i, _)| *i).collect();
+                    per_decision = policy.0.rules_for(&Decision {
+                        tasks,
+                        waiting: &waiting,
+                        competing: &candidates,
+                        context: &context,
+                    });
+                    &per_decision
+                }
+                Rules::Keys(_) | Rules::Order(_) => unreachable!("decided by key above"),
+            };
+            engine
+                .best_of(tasks, &candidates, &context)
+                .expect("the conflict set is non-empty")
+        };
+        // The resources that run loads, and per task the load its activity waits for.
+        let run_loads = ResourceSet::of(
+            resources.len(),
+            (0..resources.len()).filter(|&r| resources[r].loads.is_some()),
+        );
+        let any_loads = resources.iter().any(|r| r.loads.is_some());
+        let mut held: Vec<Option<Hold>> = tasks.iter().map(|_| None).collect();
+        let mut clock = start_time_ms;
+        // Whether work of `category` that is not waiting for it already may still come to the
+        // resource at `r`.
+        let may_come = |r: usize, category: &str, held: &[Option<Hold>], cursor: &[usize]| {
+            let apart = resources[r].loads.is_some_and(|l| l.same_category);
+            tasks.iter().enumerate().any(|(i, task)| {
+                let next = match held[i].as_ref().and_then(|h| h.resource) {
+                    Some(at) if at == r => return false,
+                    // It is on its way to another: what it does after may come.
+                    Some(_) => cursor[i] + 1,
+                    None => cursor[i],
+                };
+                (!apart || task.category == category)
+                    && (next..task.activities.len()).any(|step| {
+                        eligible[i][step].contains(r)
+                            && !fixed_by_activity.contains_key(task.activities[step].id.as_str())
+                    })
+            })
+        };
+
         loop {
             // Who offers, and from when: the placements themselves stay in `kept` (a decision
             // reads only the start of each, and takes the one placement it chooses).
@@ -639,6 +715,35 @@ impl SimpleScheduler {
                 break;
             }
 
+            // What waits for a load competes again when it has waited long enough, or nothing
+            // more can come to join it. Where everything waits for everything, nothing comes.
+            let mut stuck = false;
+            let natural = if any_loads && held.iter().any(Option::is_some) {
+                let natural = offers.clone();
+                let mut coming: HashMap<(usize, &str), bool> = HashMap::new();
+                for (i, start) in &mut offers {
+                    let Some(hold) = &held[*i] else { continue };
+                    let category = tasks[*i].category.as_str();
+                    let waits = hold.resource.is_some_and(|r| {
+                        *coming
+                            .entry((r, category))
+                            .or_insert_with(|| may_come(r, category, &held, &cursor))
+                    });
+                    let from = if waits { hold.until } else { hold.not_before };
+                    *start = (*start).max(from).max(clock);
+                }
+                stuck = offers.iter().all(|&(_, start)| start == i64::MAX);
+                if stuck {
+                    for (offer, &(i, start)) in offers.iter_mut().zip(&natural) {
+                        let from = held[i].as_ref().map_or(clock, |h| h.not_before.max(clock));
+                        offer.1 = start.max(from);
+                    }
+                }
+                Some(natural)
+            } else {
+                None
+            };
+
             // Non-delay: decide at the earliest start, among what can start then.
             let now = offers
                 .iter()
@@ -651,42 +756,204 @@ impl SimpleScheduler {
                 .filter(|(_, &(_, start))| start == now)
                 .map(|(k, _)| k)
                 .collect();
-            let context = decision_context(
-                fields,
-                tasks,
-                &eligible,
-                &timelines,
-                &fixed_by_activity,
-                &cursor,
-                &ready,
-                &offers,
-                &conflict,
-                start_time_ms,
-            );
-            let candidates: Vec<usize> = conflict.iter().map(|&k| offers[k].0).collect();
-            let chosen = if let Some(keys) = keys {
-                lowest_key(keys, &candidates, &cursor)
-            } else {
-                let per_decision;
-                let engine = match &self.rules {
-                    Rules::Priority => &by_priority,
-                    Rules::Engine(engine) => engine,
-                    Rules::Policy(policy) => {
-                        let waiting: Vec<usize> = offers.iter().map(|(i, _)| *i).collect();
-                        per_decision = policy.0.rules_for(&Decision {
-                            tasks,
-                            waiting: &waiting,
-                            competing: &candidates,
-                            context: &context,
-                        });
-                        &per_decision
+            let chosen = decide(&conflict, &offers, &timelines, &cursor, &ready);
+            if any_loads
+                && (held[chosen].is_some() || eligible[chosen][cursor[chosen]].meets(&run_loads))
+            {
+                clock = clock.max(now);
+                let natural = natural.as_deref().unwrap_or(&offers);
+                let asking = |i: usize| {
+                    let activity = &tasks[i].activities[cursor[i]];
+                    Asking {
+                        index: i,
+                        task: &tasks[i],
+                        activity,
+                        pools: &pools[i][cursor[i]],
+                        own: own.get(activity.id.as_str()),
+                        ready: activity.release_time.map_or(ready[i], |r| ready[i].max(r)),
+                        came_from: &came_from[i],
                     }
-                    Rules::Keys(_) | Rules::Order(_) => unreachable!("decided by key above"),
                 };
-                engine
-                    .best_of(tasks, &candidates, &context)
-                    .expect("the conflict set is non-empty")
-            };
+                // From now on -- or, where waiting let the last time for it go by, from when it
+                // could have started.
+                let place = |i: usize| {
+                    let at = asking(i);
+                    let among = Among {
+                        resources,
+                        pools: at.pools,
+                    };
+                    let from = |not_before: i64| {
+                        self.place_activity_from(
+                            at.activity,
+                            at.task,
+                            &timelines,
+                            at.own,
+                            &last_run,
+                            among,
+                            at.ready,
+                            at.came_from,
+                            not_before,
+                        )
+                    };
+                    from(now)
+                        .or_else(|| from(i64::MIN))
+                        .expect("an activity that made an offer can be placed")
+                };
+                let offered = place(chosen);
+                if offered.start_ms > now {
+                    held[chosen] = Some(Hold {
+                        resource: None,
+                        until: offered.start_ms,
+                        not_before: offered.start_ms,
+                    });
+                    continue;
+                }
+                // The load that is started, or `None` when it waits with the chosen activity
+                // in it. A load that waits without it leaves it to open one of its own.
+                let mut after_waiting = true;
+                let started = loop {
+                    let (mut first, mut placement) = (chosen, offered.clone());
+                    // Work already waiting for the same load may come before it.
+                    let on = Load::runs_on(&placement, resources, &position);
+                    if let Some(on) = on.filter(|_| after_waiting) {
+                        let at_now: Vec<(usize, i64)> = natural
+                            .iter()
+                            .filter(|&&(i, start)| {
+                                start <= now
+                                    && (i == first
+                                        || held[i].as_ref().is_some_and(|h| h.resource == Some(on)))
+                            })
+                            .map(|&(i, _)| (i, now))
+                            .collect();
+                        if at_now.len() > 1 {
+                            let all: Vec<usize> = (0..at_now.len()).collect();
+                            let before = decide(&all, &at_now, &timelines, &cursor, &ready);
+                            if before != first {
+                                let other = place(before);
+                                if other.start_ms <= now
+                                    && Load::runs_on(&other, resources, &position) == Some(on)
+                                {
+                                    (first, placement) = (before, other);
+                                }
+                            }
+                        }
+                    }
+                    let start = placement.start_ms;
+                    let load = Load::open(
+                        &asking(first),
+                        &placement,
+                        resources,
+                        &timelines,
+                        &position,
+                        &self.transition_matrices,
+                        &last_run,
+                    );
+                    let (members, bookings) = match (on, load) {
+                        (Some(on), Some(mut load)) => {
+                            // The others that could start with it, the one the rule picks first.
+                            let at_start: Vec<(usize, i64)> = natural
+                                .iter()
+                                .map(|&(i, from)| (i, from.max(start)))
+                                .collect();
+                            let mut open: Vec<usize> = (0..at_start.len())
+                                .filter(|&k| {
+                                    let (i, from) = at_start[k];
+                                    i != first
+                                        && from == start
+                                        && eligible[i][cursor[i]].contains(on)
+                                })
+                                .collect();
+                            let mut full = !load.has_room();
+                            while load.has_room() && !open.is_empty() {
+                                let next = decide(&open, &at_start, &timelines, &cursor, &ready);
+                                open.retain(|&k| at_start[k].0 != next);
+                                full |= load.join(&asking(next)) == Joined::NoRoom;
+                            }
+                            let rules = resources[on].loads.expect("a load runs on it");
+                            let waited_to = |i: usize| {
+                                rules
+                                    .max_wait_ms
+                                    .map_or(i64::MAX, |wait| asking(i).ready.saturating_add(wait))
+                            };
+                            if !full && !stuck && load.units() < rules.min_load && start == now {
+                                let members: Vec<usize> = load.members().collect();
+                                let category = tasks[first].category.as_str();
+                                for &i in &members {
+                                    held[i] = Some(Hold {
+                                        resource: Some(on),
+                                        until: waited_to(i),
+                                        not_before: now,
+                                    });
+                                }
+                                if members.iter().all(|&i| waited_to(i) > now)
+                                    && may_come(on, category, &held, &cursor)
+                                {
+                                    if members.contains(&chosen) {
+                                        break None;
+                                    }
+                                    after_waiting = false;
+                                    continue;
+                                }
+                            }
+                            load.close()
+                        }
+                        _ => {
+                            let bookings = placement
+                                .selections
+                                .iter()
+                                .map(|(rid, _, usage)| (position[rid.as_str()], *usage))
+                                .collect();
+                            (vec![(first, placement)], bookings)
+                        }
+                    };
+                    break Some((start, members, bookings));
+                };
+                let Some((start, members, bookings)) = started else {
+                    continue;
+                };
+                let end = members[0].1.end_ms;
+                for &(r, units) in &bookings {
+                    timelines
+                        .get_mut(&resources[r].id)
+                        .expect("every resource has a timeline")
+                        .book(start, end, units);
+                    books.booked(r);
+                }
+                let booked = ResourceSet::of(resources.len(), bookings.iter().map(|&(r, _)| r));
+                for (i, placement) in members {
+                    let (task, activity) = (&tasks[i], &tasks[i].activities[cursor[i]]);
+                    self.emit(
+                        &mut schedule,
+                        &mut last_run,
+                        task,
+                        activity,
+                        None,
+                        &placement,
+                    );
+                    (quick[i], kept[i], held[i]) = (None, None, None);
+                    ready[i] = end;
+                    previous[i] = Some((start, end));
+                    settled.insert(&activity.id, Some(end));
+                    came_from[i] = placement.selections.into_iter().map(|s| s.0).collect();
+                    cursor[i] += 1;
+                }
+                // The offers that read a resource just booked are made again.
+                for (j, offer) in quick.iter_mut().enumerate() {
+                    if offer.is_some() && start_reads[j][cursor[j]].meets(&booked) {
+                        *offer = None;
+                    }
+                }
+                for offer in &mut kept {
+                    if offer
+                        .as_ref()
+                        .is_some_and(|(_, read)| read.iter().any(|r| booked.contains(position[r])))
+                    {
+                        *offer = None;
+                    }
+                }
+                continue;
+            }
+
             let k = offers
                 .iter()
                 .position(|(i, _)| *i == chosen)
@@ -729,28 +996,15 @@ impl SimpleScheduler {
                     .collect()
             };
             for (part, piece) in pieces {
-                for (resource_id, setup_ms, usage) in &piece.selections {
+                for (resource_id, _, usage) in &piece.selections {
                     let tl = timelines
                         .get_mut(resource_id)
                         .expect("selection references known resource");
                     tl.book(piece.start_ms, piece.end_ms, *usage);
                     // What an offer found of this resource is no longer known to hold.
                     books.booked(position[resource_id.as_str()]);
-                    let companion = piece.companions.contains(resource_id);
-                    let mut assignment = Assignment::new(
-                        &activity.id,
-                        &task.id,
-                        resource_id,
-                        piece.start_ms,
-                        piece.end_ms,
-                    )
-                    .with_setup(*setup_ms);
-                    assignment.part = part;
-                    schedule.add_assignment(assignment);
-                    if !companion && self.transition_matrices.has_matrix(resource_id) {
-                        last_run.ran(resource_id, piece.start_ms, &task.category);
-                    }
                 }
+                self.emit(&mut schedule, &mut last_run, task, activity, part, piece);
             }
             // The offers that read a resource just booked are made again.
             if cheap.is_some() {
@@ -787,6 +1041,35 @@ impl SimpleScheduler {
             cursor[i] += 1;
         }
         schedule
+    }
+
+    /// Writes `piece` of `activity` into the schedule, and what the resources
+    /// with a transition matrix are set up for after it.
+    fn emit(
+        &self,
+        schedule: &mut Schedule,
+        last_run: &mut LastRun,
+        task: &Task,
+        activity: &Activity,
+        part: Option<Part>,
+        piece: &Placement,
+    ) {
+        for (resource_id, setup_ms, _) in &piece.selections {
+            let mut assignment = Assignment::new(
+                &activity.id,
+                &task.id,
+                resource_id,
+                piece.start_ms,
+                piece.end_ms,
+            )
+            .with_setup(*setup_ms);
+            assignment.part = part;
+            schedule.add_assignment(assignment);
+            let companion = piece.companions.contains(resource_id);
+            if !companion && self.transition_matrices.has_matrix(resource_id) {
+                last_run.ran(resource_id, piece.start_ms, &task.category);
+            }
+        }
     }
 
     /// The resources a booking on which can change `placement`, the offer of
@@ -1013,6 +1296,34 @@ impl SimpleScheduler {
         ready: i64,
         came_from: &[String],
     ) -> Option<Placement> {
+        self.place_activity_from(
+            activity,
+            task,
+            timelines,
+            own,
+            last_run,
+            among,
+            ready,
+            came_from,
+            i64::MIN,
+        )
+    }
+
+    /// [`place_activity`](Self::place_activity), starting no earlier than
+    /// `not_before`.
+    #[allow(clippy::too_many_arguments)]
+    fn place_activity_from(
+        &self,
+        activity: &Activity,
+        task: &Task,
+        timelines: &HashMap<String, ResourceTimeline>,
+        own: Option<&ResourceTimeline>,
+        last_run: &LastRun,
+        among: Among,
+        ready: i64,
+        came_from: &[String],
+        not_before: i64,
+    ) -> Option<Placement> {
         let resources = among.resources;
         let ready = activity.release_time.map_or(ready, |r| ready.max(r));
         let lookup = |id: &str| resources.iter().find(|r| r.id == id);
@@ -1047,7 +1358,7 @@ impl SimpleScheduler {
         // Each candidate is judged on its own time there; at the same start
         // the one that processes faster is taken (non-delay first, then the
         // shorter processing).
-        let mut t = ready;
+        let mut t = ready.max(not_before);
         let mut selections: Vec<(&str, i32)> = Vec::new();
         let mut fits: Vec<(i64, i64, &str)> = Vec::new();
         for _ in 0..MAX_FIXED_POINT_ITERS {
@@ -1503,7 +1814,7 @@ impl ResourceSet {
         let held = resources
             .iter()
             .enumerate()
-            .filter(|(k, _)| self.0[k / 64] & (1 << (k % 64)) != 0)
+            .filter(|(k, _)| self.contains(*k))
             .flat_map(|(k, r)| {
                 std::iter::once(k).chain(
                     r.companions
@@ -1512,6 +1823,11 @@ impl ResourceSet {
                 )
             });
         Self::of(resources.len(), held)
+    }
+
+    /// Whether the resource at `position` is in the set.
+    fn contains(&self, position: usize) -> bool {
+        self.0[position / 64] & (1 << (position % 64)) != 0
     }
 
     /// Whether the two sets share a resource.
@@ -2916,13 +3232,18 @@ mod tests {
     }
 
     #[test]
-    fn a_resource_that_runs_loads_takes_one_activity_at_a_time() {
+    fn a_resource_that_runs_loads_takes_what_fits_together() {
         let mut resources = operator_and_machines(&["A", "B"]);
         resources[2] = resources[2]
             .clone()
             .with_loads(crate::models::Loads::default());
         let s = SimpleScheduler::new()
             .schedule(&valid(&[shared("A", 5), shared("B", 5)], &resources), 0);
+        assert_eq!([start_of(&s, "A-1"), start_of(&s, "B-1")], [0, 0]);
+        assert!(s.violations.is_empty(), "{:?}", s.violations);
+        // Eleven of ten places: the second is a load of its own.
+        let s = SimpleScheduler::new()
+            .schedule(&valid(&[shared("A", 5), shared("B", 6)], &resources), 0);
         assert_eq!([start_of(&s, "A-1"), start_of(&s, "B-1")], [0, 1_000]);
         assert!(s.violations.is_empty(), "{:?}", s.violations);
     }

@@ -536,12 +536,38 @@ assert!(check(600).is_empty()); // one load after the other
 assert_eq!(check(100)[0].violation_type, ViolationType::JoinedRunningLoad);
 ```
 
-The feasibility check judges loads put together by you. The schedulers do not
-put activities together yet: each runs in a load of its own, which is valid but
-leaves the machine's other places empty. A load lasts as long as its longest
-activity, so a programme of fixed length is given as the processing time on that
-machine. An activity that is resumable, split or overlapping cannot run in a
-load; the problem is refused.
+`SimpleScheduler` (and `DispatchSearch`, which searches over it) puts the loads
+together: the activity the rule picks opens one, and what else could start there
+then joins in the order the rule picks it, while there is room. By default a
+machine starts with what is there. `min_load` makes it wait until that many
+places are taken, for at most `max_wait_ms` from when an activity was ready
+(without it, until nothing more can come):
+
+```rust
+use u_schedule::models::{Activity, Loads, Resource, ResourceRequirement, Task};
+use u_schedule::{scheduler::SimpleScheduler, Problem};
+
+let spin = |id: &str, release_ms: i64| {
+    Task::new(id).with_release_time(release_ms).with_activity(
+        Activity::new(format!("{id}-spin"), id, 0)
+            .with_process_time(600)
+            .with_requirement(ResourceRequirement::new("Centrifuge")),
+    )
+};
+let makespan = |loads: Loads| {
+    let machine = Resource::new("C1", "Centrifuge").with_capacity(2).with_loads(loads);
+    let problem = Problem::new(vec![spin("T1", 0), spin("T2", 100)], vec![machine]).unwrap();
+    SimpleScheduler::new().schedule(&problem, 0).makespan_ms()
+};
+
+assert_eq!(makespan(Loads::default()), 1_200); // T1 at once, T2 after it
+assert_eq!(makespan(Loads { min_load: 2, ..Loads::default() }), 700); // both at 100
+```
+
+A load lasts as long as its longest activity, so a programme of fixed length is
+given as the processing time on that machine. An activity that is resumable,
+split or overlapping cannot run in a load; the problem is refused. The GA
+decoders and the CP builder run each activity in a load of its own.
 
 ### Moving work between resources
 
