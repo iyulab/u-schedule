@@ -208,13 +208,8 @@ impl Cheap<'_> {
                 *slot = Some(memo);
                 return Start::At(start);
             }
-            if let Some(start) = self.go_on(
-                &mut memo,
-                activity,
-                timelines,
-                among.resources,
-                books.versions(),
-            ) {
+            if let Some(start) = self.go_on(&mut memo, activity, timelines, among.resources, books)
+            {
                 *slot = Some(memo);
                 return start;
             }
@@ -246,7 +241,7 @@ impl Cheap<'_> {
         if let Some(start) = memo.past_the_tail(books, span, self.max_passes) {
             return Some(start);
         }
-        match self.go_on(memo, activity, timelines, resources, books.versions())? {
+        match self.go_on(memo, activity, timelines, resources, books)? {
             Start::At(start) => Some(start),
             _ => None,
         }
@@ -260,7 +255,7 @@ impl Cheap<'_> {
         activity: &Activity,
         timelines: &Timelines,
         resources: &[Resource],
-        versions: &[u32],
+        books: &mut Books,
     ) -> Option<Start> {
         if memo.never {
             return Some(Start::Never);
@@ -277,6 +272,16 @@ impl Cheap<'_> {
             }
             let mut t_next = t;
             for want in &mut memo.wants {
+                // Past the last of their bookings the resources that work round the clock say
+                // together when enough of them are free ([`Memo::past_the_tail`]).
+                if let Some(shape) = want.shape.filter(|_| span > 0) {
+                    let shape = books.read(shape);
+                    if shape.plain && shape.last_start <= t {
+                        t_next = t_next.max(shape.tail);
+                        continue;
+                    }
+                }
+                let versions = books.versions();
                 let usage = want.usage;
                 want.fits.retain_mut(|fit| {
                     if fit.version == versions[fit.position] && fit.at >= t {
