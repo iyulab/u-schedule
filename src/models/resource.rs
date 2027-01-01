@@ -31,9 +31,23 @@ pub struct Resource {
     /// case-sensitive comparison).
     pub resource_type: String,
     /// Number of units available simultaneously (default: 1). They are
-    /// independent: an activity may start while another runs. A machine that
-    /// runs a load together (an oven, a centrifuge) is not modelled by it.
+    /// independent: an activity may start while another runs -- unless the
+    /// resource runs [`loads`](Self::loads), whose size the capacity bounds.
     pub capacity: i32,
+    /// The resource runs loads (an oven, a centrifuge, a steriliser): the
+    /// activities in a load start together and end together, and nothing
+    /// joins while it runs. Their usages together stay within
+    /// [`capacity`](Self::capacity). `None` (the default): activities come and
+    /// go one by one.
+    ///
+    /// A load lasts as long as the longest of its activities. A machine whose
+    /// programme takes a fixed time is given that time as the processing time
+    /// of each activity on it
+    /// ([`ResourceTiming::Duration`](super::ResourceTiming::Duration)).
+    ///
+    /// Parallel batching ("p-batch") -- Pinedo (2016), Ch. 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loads: Option<Loads>,
     /// Availability schedule.
     pub calendar: Option<Calendar>,
     /// Skill names (e.g., "welding", "milling"), matched exactly against a
@@ -57,6 +71,15 @@ pub struct Resource {
     pub attributes: HashMap<String, String>,
 }
 
+/// How a resource that runs [`loads`](Resource::loads) fills them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Loads {
+    /// A load holds only tasks of one [`category`](super::Task::category) (the
+    /// same recipe, temperature or rotor). Default: any may share it.
+    pub same_category: bool,
+}
+
 impl Resource {
     /// Creates a resource of the given type, capacity 1, no skills, always
     /// available.
@@ -66,6 +89,7 @@ impl Resource {
             name: String::new(),
             resource_type: resource_type.into(),
             capacity: 1,
+            loads: None,
             calendar: None,
             skills: Vec::new(),
             companions: Vec::new(),
@@ -103,6 +127,12 @@ impl Resource {
     /// Sets the capacity.
     pub fn with_capacity(mut self, capacity: i32) -> Self {
         self.capacity = capacity;
+        self
+    }
+
+    /// Runs [`loads`](Self::loads) of up to the resource's capacity.
+    pub fn with_loads(mut self, loads: Loads) -> Self {
+        self.loads = Some(loads);
         self
     }
 

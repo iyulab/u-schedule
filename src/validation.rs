@@ -226,6 +226,17 @@ pub enum ValidationErrorKind {
         /// Its end (ms).
         end_ms: i64,
     },
+    /// An activity that pauses, splits or overlaps the step before it could run
+    /// on a resource that runs [`loads`](crate::models::Resource::loads), where
+    /// everything starts together and ends together.
+    NotInALoad {
+        /// The activity.
+        activity: String,
+        /// The resource that runs loads.
+        resource: String,
+        /// What a load does not allow: `"resumable"`, `"split"` or `"overlap"`.
+        parameter: &'static str,
+    },
     /// A GA tardiness weight outside `[0, 1]` (0 = pure makespan, 1 = pure
     /// tardiness). It used to be clamped into range.
     TardinessWeightOutOfRange {
@@ -283,6 +294,7 @@ impl ValidationErrorKind {
             ValidationErrorKind::DuplicateId { .. }
             | ValidationErrorKind::DuplicateSequence { .. } => "duplicate_id",
             ValidationErrorKind::OverlapWithoutPreviousStep { .. }
+            | ValidationErrorKind::NotInALoad { .. }
             | ValidationErrorKind::LagWithoutPredecessor { .. } => "invalid_option",
             ValidationErrorKind::InvalidResourceReference { .. }
             | ValidationErrorKind::InvalidCompanion { .. }
@@ -352,6 +364,18 @@ impl ValidationError {
             ValidationErrorKind::OverlapWithoutPreviousStep { activity } => format!(
                 "Activity '{activity}' overlaps the previous step of its task, but it is the first step"
             ),
+            ValidationErrorKind::NotInALoad {
+                activity,
+                resource,
+                parameter,
+            } => match *parameter {
+                "overlap" => format!(
+                    "Activity '{activity}' overlaps the previous step, and one of the two may run on '{resource}', which runs loads: a load starts once all its work is there and gives it back when it ends"
+                ),
+                _ => format!(
+                    "Activity '{activity}' sets {parameter} and may run on '{resource}', which runs loads: a load runs through, each activity in one piece"
+                ),
+            },
             ValidationErrorKind::OverlapShareOutOfRange {
                 activity,
                 start_after,
@@ -489,6 +513,9 @@ fn reversed_periods(
 ///     `part_overhead_ms >= 0`
 /// 18. Every predecessor lag is `>= 0` and after one of the activity's
 ///     predecessors
+/// 19. No activity that is resumable, split or overlapping the step before it
+///     could run on a resource that runs loads; nor could the step an
+///     overlapping one follows
 ///
 /// # Returns
 /// `Ok(())` if all checks pass, `Err(errors)` with all detected issues.
@@ -731,6 +758,51 @@ pub fn validate_input(tasks: &[Task], resources: &[Resource]) -> ValidationResul
                                 resource: cand.clone(),
                             },
                         ));
+                    }
+                }
+            }
+        }
+    }
+
+    // What a load does not allow stays off the resources that run loads
+    if resources.iter().any(|r| r.loads.is_some()) {
+        let by_id: HashMap<&str, &Resource> =
+            resources.iter().map(|r| (r.id.as_str(), r)).collect();
+        // The first resource `act` could hold, itself or as a companion, that runs loads.
+        let load_of = |act: &crate::models::Activity| -> Option<&str> {
+            resources
+                .iter()
+                .filter(|r| act.resource_requirements.iter().any(|req| req.accepts(r)))
+                .flat_map(|r| {
+                    let companions = r.companions.iter().filter_map(|c| by_id.get(c.as_str()));
+                    std::iter::once(r).chain(companions.copied())
+                })
+                .find(|r| r.loads.is_some())
+                .map(|r| r.id.as_str())
+        };
+        for task in tasks {
+            for act in &task.activities {
+                let own = load_of(act);
+                let previous = act.overlap.is_some().then(|| {
+                    task.activities
+                        .iter()
+                        .filter(|a| a.sequence < act.sequence)
+                        .max_by_key(|a| a.sequence)
+                });
+                for (parameter, resource) in [
+                    ("resumable", own.filter(|_| act.resumable)),
+                    ("split", own.filter(|_| act.split.is_some())),
+                    (
+                        "overlap",
+                        previous.and_then(|step| own.or_else(|| step.and_then(load_of))),
+                    ),
+                ] {
+                    if let Some(resource) = resource {
+                        errors.push(ValidationError::new(ValidationErrorKind::NotInALoad {
+                            activity: act.id.clone(),
+                            resource: resource.to_string(),
+                            parameter,
+                        }));
                     }
                 }
             }
@@ -1257,6 +1329,90 @@ mod tests {
                 Resource::new("M1", "Machine").with_transport_to("M2", -1)
             )),
             ["parameter_out_of_range"]
+        );
+    }
+
+    #[test]
+    fn what_a_load_does_not_allow_is_refused_where_a_load_could_run_it() {
+        use crate::models::{Loads, Overlap, Split};
+        let oven = Resource::new("OVEN", "Oven")
+            .with_capacity(4)
+            .with_loads(Loads::default());
+        let resources = [
+            oven,
+            Resource::new("SAW", "Saw"),
+            Resource::new("RACK", "Rack").with_companion("OVEN"),
+        ];
+        let step = |id: &str, sequence: i32, kind: &str| {
+            Activity::new(id, "J", sequence)
+                .with_process_time(100)
+                .with_requirement(ResourceRequirement::new(kind))
+        };
+        let refused = |steps: Vec<Activity>| -> Vec<(String, String, &'static str)> {
+            let task = steps
+                .into_iter()
+                .fold(Task::new("J"), |task, step| task.with_activity(step));
+            match validate_input(&[task], &resources) {
+                Ok(()) => Vec::new(),
+                Err(errors) => errors
+                    .into_iter()
+                    .map(|e| match e.kind {
+                        ValidationErrorKind::NotInALoad {
+                            activity,
+                            resource,
+                            parameter,
+                        } => (activity, resource, parameter),
+                        other => panic!("{other:?}"),
+                    })
+                    .collect(),
+            }
+        };
+        let of =
+            |activity: &str, parameter| vec![(activity.to_string(), "OVEN".to_string(), parameter)];
+        let pausing = |mut a: Activity| {
+            a.resumable = true;
+            a
+        };
+        let split = |mut a: Activity| {
+            a.split = Some(Split {
+                max_parts: 2,
+                min_part_ms: 0,
+                part_overhead_ms: 0,
+            });
+            a
+        };
+        let overlapping = |mut a: Activity| {
+            a.overlap = Some(Overlap {
+                start_after: 0.5,
+                finish_after_ms: 0,
+            });
+            a
+        };
+
+        assert_eq!(refused(vec![step("A", 0, "Oven"), step("B", 1, "Saw")]), []);
+        assert_eq!(
+            refused(vec![pausing(step("A", 0, "Oven"))]),
+            of("A", "resumable")
+        );
+        assert_eq!(
+            refused(vec![pausing(step("A", 0, "Rack"))]),
+            of("A", "resumable")
+        );
+        assert_eq!(refused(vec![split(step("A", 0, "Oven"))]), of("A", "split"));
+        // Neither into a load nor out of one.
+        for (first, second) in [("Saw", "Oven"), ("Oven", "Saw")] {
+            assert_eq!(
+                refused(vec![step("A", 0, first), overlapping(step("B", 1, second))]),
+                of("B", "overlap")
+            );
+        }
+        // Away from the oven they are fine.
+        assert_eq!(
+            refused(vec![
+                pausing(step("A", 0, "Saw")),
+                overlapping(split(step("B", 1, "Saw"))),
+            ]),
+            []
         );
     }
 

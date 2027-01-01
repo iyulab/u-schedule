@@ -2916,6 +2916,18 @@ mod tests {
     }
 
     #[test]
+    fn a_resource_that_runs_loads_takes_one_activity_at_a_time() {
+        let mut resources = operator_and_machines(&["A", "B"]);
+        resources[2] = resources[2]
+            .clone()
+            .with_loads(crate::models::Loads::default());
+        let s = SimpleScheduler::new()
+            .schedule(&valid(&[shared("A", 5), shared("B", 5)], &resources), 0);
+        assert_eq!([start_of(&s, "A-1"), start_of(&s, "B-1")], [0, 1_000]);
+        assert!(s.violations.is_empty(), "{:?}", s.violations);
+    }
+
+    #[test]
     fn a_usage_above_every_capacity_is_left_unfilled() {
         let s = SimpleScheduler::new().schedule(
             &valid(&[shared("A", 11)], &operator_and_machines(&["A"])),

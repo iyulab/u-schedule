@@ -8,10 +8,17 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Added
+
+- `Resource::loads`: a machine whose activities start and end together and that nothing joins while it runs (an oven, a centrifuge).
+  The feasibility check reports an activity that joins a running load (`ViolationType::JoinedRunningLoad`), a load above the capacity,
+  and, with `Loads::same_category`, one of several categories (`ViolationType::MixedLoad`). The schedulers run each activity in a load
+  of its own. An activity that is resumable, split or overlapping is refused where it could run in a load
+  (`ValidationErrorKind::NotInALoad`).
+  **Breaking** for code that builds `Resource` field by field, and for an exhaustive `match` on `ViolationType` or `ValidationErrorKind`.
+
 ### Changed
 
-- The documentation of `Resource::capacity` and the solver enforcement matrix say that loads which start and end together (an oven,
-  a centrifuge) are not modelled, and that the feasibility check does not report an activity that joins a running one.
 - **Breaking**: built on u-metaheur 0.23, whose `BrkgaConfig` a `DispatchSearch` takes. Code that builds one with u-metaheur itself needs
   u-metaheur 0.23.
 

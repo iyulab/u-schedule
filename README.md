@@ -505,11 +505,43 @@ the GA decoders and the CP builder hold each resource for one activity at a
 time, so their schedules stay within any capacity without sharing it.
 
 The places of a capacity are independent: activities enter and leave one at a
-time. A machine that takes a **load** — an oven, a centrifuge, a steriliser,
-where everything starts and ends together and nothing joins while it runs — is
-not modelled. An activity may be placed beside one already running there, and
-neither the feasibility check nor `Schedule::is_valid()` reports it. With
-capacity 1 the plan can be run on such a machine, one activity per load.
+time. A machine that takes a **load** — an oven, a centrifuge, a steriliser —
+says so with `loads`: everything in a load starts and ends together, its usages
+stay within the capacity, and nothing joins while it runs. `same_category`
+keeps tasks of different categories out of one load.
+
+```rust
+use u_schedule::models::{Assignment, Loads, Resource, Schedule, ViolationType};
+use u_schedule::models::{Activity, ResourceRequirement, Task};
+use u_schedule::scheduler::{check_schedule, FeasibilityInput};
+
+let spin = |id: &str| {
+    Task::new(id).with_activity(
+        Activity::new(format!("{id}-spin"), id, 0)
+            .with_process_time(600)
+            .with_requirement(ResourceRequirement::new("Centrifuge")),
+    )
+};
+let tasks = [spin("T1"), spin("T2")];
+let resources = [Resource::new("C1", "Centrifuge").with_capacity(12).with_loads(Loads::default())];
+let check = |second: i64| {
+    let mut plan = Schedule::new();
+    plan.add_assignment(Assignment::new("T1-spin", "T1", "C1", 0, 600));
+    plan.add_assignment(Assignment::new("T2-spin", "T2", "C1", second, second + 600));
+    check_schedule(&plan, &FeasibilityInput { tasks: &tasks, resources: &resources, constraints: &[] })
+};
+
+assert!(check(0).is_empty()); // one load
+assert!(check(600).is_empty()); // one load after the other
+assert_eq!(check(100)[0].violation_type, ViolationType::JoinedRunningLoad);
+```
+
+The feasibility check judges loads put together by you. The schedulers do not
+put activities together yet: each runs in a load of its own, which is valid but
+leaves the machine's other places empty. A load lasts as long as its longest
+activity, so a programme of fixed length is given as the processing time on that
+machine. An activity that is resumable, split or overlapping cannot run in a
+load; the problem is refused.
 
 ### Moving work between resources
 

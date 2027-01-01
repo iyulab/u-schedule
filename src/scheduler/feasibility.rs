@@ -42,6 +42,12 @@
 //! of its own working time), starting no earlier than its and its task's
 //! release.
 //!
+//! On a resource that runs [loads](crate::models::Resource::loads), the
+//! assignments with one start and one end are a load: their usages together
+//! stay within its capacity, no other load runs meanwhile, and with
+//! [`same_category`](crate::models::Loads::same_category) their tasks share one
+//! category (an external booking has none to compare).
+//!
 //! Not checked (documented gap): `Constraint::TransitionCost` (needs
 //! sequence semantics), and so whether an assignment's recorded setup is the
 //! one the resource's transitions call for.
@@ -53,8 +59,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::models::{
-    transport_between, Activity, Assignment, Constraint, Part, Resource, Schedule, ScheduleIndex,
-    Task, Violation,
+    transport_between, Activity, Assignment, Constraint, Loads, Part, Resource, Schedule,
+    ScheduleIndex, Task, Violation,
 };
 
 /// One piece of an activity in a schedule: the activity, or one of its parts.
@@ -586,40 +592,51 @@ fn check_capacity(
             cap_override.insert(resource_id.as_str(), *max_capacity);
         }
     }
-    let activities: HashMap<&str, &Activity> = input
+    let activities: HashMap<&str, (&Task, &Activity)> = input
         .tasks
         .iter()
-        .flat_map(|t| &t.activities)
-        .map(|a| (a.id.as_str(), a))
+        .flat_map(|t| t.activities.iter().map(move |a| (a.id.as_str(), (t, a))))
         .collect();
     // Each assignment takes its activity's usage of the resource; an
     // external booking, one unit.
     // By resource id: the violations come out in one order, whatever the hasher.
-    let mut by_resource: BTreeMap<&str, Vec<(i64, i64, i32)>> = BTreeMap::new();
+    let mut by_resource: BTreeMap<&str, Vec<Held>> = BTreeMap::new();
     for a in &schedule.assignments {
         let usage = match (
             activities.get(a.activity_id.as_str()),
             res_by_id.get(a.resource_id.as_str()),
         ) {
-            (Some(activity), Some(resource)) => activity.usage_on(resource),
+            (Some((_, activity)), Some(resource)) => activity.usage_on(resource),
             _ => 1,
         };
         by_resource
             .entry(a.resource_id.as_str())
             .or_default()
-            .push((a.start_ms, a.end_ms, usage));
+            .push(Held {
+                start_ms: a.start_ms,
+                end_ms: a.end_ms,
+                usage,
+                activity_id: a.activity_id.as_str(),
+                category: activities
+                    .get(a.activity_id.as_str())
+                    .map(|(task, _)| task.category.as_str()),
+            });
     }
-    for (rid, intervals) in by_resource {
+    for (rid, mut intervals) in by_resource {
         let base = res_by_id.get(rid).map_or(1, |r| r.capacity.max(1));
         let cap = cap_override.get(rid).map_or(base, |&c| base.min(c));
+        if let Some(loads) = res_by_id.get(rid).and_then(|r| r.loads) {
+            check_loads(rid, loads, cap, &mut intervals, out);
+            continue;
+        }
         // 부하는 구간 시작점에서만 증가
         let peak = intervals
             .iter()
-            .map(|&(s, _, _)| {
+            .map(|at| {
                 intervals
                     .iter()
-                    .filter(|&&(s2, e2, _)| s2 <= s && s < e2)
-                    .map(|&(_, _, u)| u)
+                    .filter(|h| h.start_ms <= at.start_ms && at.start_ms < h.end_ms)
+                    .map(|h| h.usage)
                     .sum::<i32>()
             })
             .max()
@@ -629,6 +646,69 @@ fn check_capacity(
                 rid,
                 format!("resource '{rid}' peak load {peak} exceeds capacity {cap}"),
             ));
+        }
+    }
+}
+
+/// One assignment's hold on a resource.
+struct Held<'a> {
+    start_ms: i64,
+    end_ms: i64,
+    usage: i32,
+    activity_id: &'a str,
+    /// Its task's category; an external booking has none.
+    category: Option<&'a str>,
+}
+
+/// The loads of `resource_id`: the holds with one start and one end are one
+/// load, within `capacity`, alone on the resource while it runs.
+fn check_loads(
+    resource_id: &str,
+    loads: Loads,
+    capacity: i32,
+    held: &mut [Held],
+    out: &mut Vec<Violation>,
+) {
+    held.sort_by_key(|h| (h.start_ms, h.end_ms));
+    // The load before, of those so far, that runs on the longest.
+    let mut running: Option<(i64, i64)> = None;
+    for load in held.chunk_by(|a, b| (a.start_ms, a.end_ms) == (b.start_ms, b.end_ms)) {
+        let (start, end) = (load[0].start_ms, load[0].end_ms);
+        if let Some((from, until)) = running.filter(|&(_, until)| start < until) {
+            for h in load {
+                out.push(Violation::joined_running_load(
+                    h.activity_id,
+                    format!(
+                        "activity '{}' [{start}..{end}) runs on '{resource_id}' while its load [{from}..{until}) does",
+                        h.activity_id
+                    ),
+                ));
+            }
+        }
+        let usage: i32 = load.iter().map(|h| h.usage).sum();
+        if usage > capacity {
+            out.push(Violation::capacity_exceeded(
+                resource_id,
+                format!(
+                    "the load of '{resource_id}' at {start} takes {usage}; its capacity is {capacity}"
+                ),
+            ));
+        }
+        if loads.same_category {
+            let mut categories = load.iter().filter_map(|h| h.category);
+            if let Some(first) = categories.next() {
+                if let Some(other) = categories.find(|&c| c != first) {
+                    out.push(Violation::mixed_load(
+                        resource_id,
+                        format!(
+                            "the load of '{resource_id}' at {start} mixes categories '{first}' and '{other}'"
+                        ),
+                    ));
+                }
+            }
+        }
+        if running.is_none_or(|(_, until)| end > until) {
+            running = Some((start, end));
         }
     }
 }
@@ -1632,6 +1712,88 @@ mod tests {
         assert_eq!(
             ids, sorted,
             "the same input reports its violations in one order"
+        );
+    }
+
+    /// What is found of `plan` -- (task, start, end) on an oven of capacity 4,
+    /// each task taking 2 of it and named by its category.
+    fn in_the_oven(loads: Loads, plan: &[(&str, i64, i64)]) -> Vec<(ViolationType, String)> {
+        let tasks: Vec<Task> = plan
+            .iter()
+            .filter(|(id, _, _)| *id != "PIN")
+            .map(|(id, _, _)| {
+                Task::new(*id).with_category(&id[..1]).with_activity(
+                    Activity::new(format!("{id}-1"), *id, 0)
+                        .with_process_time(100)
+                        .with_requirement(ResourceRequirement::new("Oven").with_usage(2)),
+                )
+            })
+            .collect();
+        let resources = [Resource::new("OVEN", "Oven")
+            .with_capacity(4)
+            .with_loads(loads)];
+        let mut schedule = Schedule::new();
+        for &(id, start, end) in plan {
+            schedule.add_assignment(Assignment::new(format!("{id}-1"), id, "OVEN", start, end));
+        }
+        check_schedule(
+            &schedule,
+            &FeasibilityInput {
+                tasks: &tasks,
+                resources: &resources,
+                constraints: &[],
+            },
+        )
+        .into_iter()
+        .map(|v| (v.violation_type, v.entity_id))
+        .collect()
+    }
+
+    #[test]
+    fn a_load_starts_and_ends_together_within_the_capacity() {
+        let any = Loads::default();
+        let joined = |id: &str| (ViolationType::JoinedRunningLoad, format!("{id}-1"));
+        let none: [(ViolationType, String); 0] = [];
+        // Together, and one load right after the other.
+        assert_eq!(in_the_oven(any, &[("A1", 0, 100), ("B1", 0, 100)]), none);
+        assert_eq!(in_the_oven(any, &[("A1", 0, 100), ("B1", 100, 200)]), none);
+        // Room for both, and still not while the first runs.
+        assert_eq!(
+            in_the_oven(any, &[("B1", 50, 150), ("A1", 0, 100)]),
+            [joined("B1")]
+        );
+        // One start and two ends are two loads.
+        assert_eq!(
+            in_the_oven(any, &[("A1", 0, 100), ("B1", 0, 150)]),
+            [joined("B1")]
+        );
+        // The load that runs on is the long one, not the last before.
+        assert_eq!(
+            in_the_oven(any, &[("A1", 0, 900), ("B1", 100, 200), ("C1", 300, 400)]),
+            [joined("B1"), joined("C1")]
+        );
+        // An external booking is a load too, of one unit.
+        assert_eq!(
+            in_the_oven(any, &[("PIN", 0, 100), ("B1", 50, 150)]),
+            [joined("B1")]
+        );
+        assert_eq!(
+            in_the_oven(any, &[("A1", 0, 100), ("B1", 0, 100), ("C1", 0, 100)]),
+            [(ViolationType::CapacityExceeded, "OVEN".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_load_of_one_category_takes_no_other() {
+        let apart = Loads {
+            same_category: true,
+        };
+        let none: [(ViolationType, String); 0] = [];
+        assert_eq!(in_the_oven(apart, &[("A1", 0, 100), ("A2", 0, 100)]), none);
+        assert_eq!(in_the_oven(apart, &[("A1", 0, 100), ("PIN", 0, 100)]), none);
+        assert_eq!(
+            in_the_oven(apart, &[("A1", 0, 100), ("B1", 0, 100)]),
+            [(ViolationType::MixedLoad, "OVEN".to_string())]
         );
     }
 

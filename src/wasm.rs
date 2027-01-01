@@ -508,6 +508,11 @@ fn finding_fields(kind: &ValidationErrorKind) -> serde_json::Value {
         ValidationErrorKind::OverlapWithoutPreviousStep { activity } => {
             json!({ "parameter": "overlap", "activity": activity })
         }
+        ValidationErrorKind::NotInALoad {
+            activity,
+            resource: _,
+            parameter,
+        } => json!({ "parameter": parameter, "activity": activity }),
         ValidationErrorKind::OverlapShareOutOfRange {
             activity,
             start_after,
@@ -2490,7 +2495,7 @@ impl JobShopViolation {
     }
 
     /// The wire violation for the library's own: job-shop problems have no
-    /// skills, synchronized steps or custom checks, so those do not arise.
+    /// skills, synchronized steps, loads or custom checks, so those do not arise.
     fn of(v: Violation) -> Self {
         let (entity, message) = (v.entity_id, v.message);
         match v.violation_type {
@@ -2498,7 +2503,9 @@ impl JobShopViolation {
             ViolationType::RequirementUnfilled | ViolationType::SkillMismatch => {
                 Self::RequirementUnfilled { entity, message }
             }
-            ViolationType::CapacityExceeded => Self::CapacityExceeded { entity, message },
+            ViolationType::CapacityExceeded
+            | ViolationType::JoinedRunningLoad
+            | ViolationType::MixedLoad => Self::CapacityExceeded { entity, message },
             ViolationType::PrecedenceViolation | ViolationType::SynchronizeViolation => {
                 Self::PrecedenceViolation { entity, message }
             }

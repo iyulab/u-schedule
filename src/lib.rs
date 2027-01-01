@@ -32,7 +32,7 @@
 //! | Multi-requirement simultaneous hold | ✅ | ❌ (single resource per activity) | refused |
 //! | Resource calendar | ✅ | ❌ | refused |
 //! | Capacity > 1 | ✅ | ❌ | one at a time, never `Optimal` |
-//! | Loads that start and end together on one resource | ❌ (not modelled, nor checked) | ❌ | ❌ |
+//! | `Resource::loads`, activities that start and end together | a load of one each | a load of one each | a load of one each, never `Optimal` |
 //! | Setup/teardown duration components | ✅ | ✅ | ✅ |
 //! | `TransitionMatrix` sequence-dependent setup | ✅ | ✅ | refused |
 //! | `Constraint::TimeWindow` | validated only | validated only | ✅ |

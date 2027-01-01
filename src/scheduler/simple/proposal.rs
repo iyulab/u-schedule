@@ -188,6 +188,7 @@ mod tests {
     use crate::dispatching::{rules, RuleEngine};
     use crate::models::{
         ActivityDuration, Calendar, Overlap, ResourceRequirement, ResourceTiming, Split, Task,
+        ViolationType,
     };
     use crate::Problem;
 
@@ -295,6 +296,9 @@ mod tests {
                 let mut r = Resource::new(format!("{kind}{k}"), kind);
                 if rng.chance(4) {
                     r = r.with_capacity(2 + rng.below(2) as i32);
+                    if rng.chance(2) {
+                        r = r.with_loads(crate::models::Loads::default());
+                    }
                 }
                 if rng.chance(4) {
                     let mut calendar = Calendar::new("shift");
@@ -874,6 +878,8 @@ mod tests {
             resources[0] = resources[0].clone().with_transport_to(other, 20);
         }
         let matrix = kind == 2;
+        // Three in four of the worlds with loads get only work that loads may hold.
+        let whole = resources.iter().any(|r| r.loads.is_some()) && !rng.chance(4);
         let ids: Vec<String> = resources.iter().map(|r| r.id.clone()).collect();
         let tasks_n = 5 + rng.below(26) as usize;
         let tasks: Vec<Task> = (0..tasks_n)
@@ -905,6 +911,9 @@ mod tests {
                     if s > 0 && rng.chance(8) {
                         a = a.with_overlap(Overlap::new(0.5));
                     }
+                    if whole {
+                        (a.resumable, a.split, a.overlap) = (false, None, None);
+                    }
                     if rng.chance(10) {
                         a = a.with_speed_on("Machine0", 2.0);
                     }
@@ -929,7 +938,16 @@ mod tests {
                 task
             })
             .collect();
-        Problem::new(tasks, resources).ok().map(|p| (p, matrix))
+        // Work that pauses, splits or overlaps is refused on a resource that runs loads: such a
+        // problem is kept, without the loads.
+        let mut one_by_one = resources.clone();
+        for r in &mut one_by_one {
+            r.loads = None;
+        }
+        Problem::new(tasks.clone(), resources)
+            .or_else(|_| Problem::new(tasks, one_by_one))
+            .ok()
+            .map(|p| (p, matrix))
     }
 
     fn dispatcher(rule: usize, matrix: bool, reference: bool) -> SimpleScheduler {
@@ -957,12 +975,14 @@ mod tests {
     #[test]
     fn the_dispatcher_with_cheap_offers_schedules_what_the_reference_does() {
         let mut valid = 0;
+        let mut with_loads = 0;
         for seed in 0..260u64 {
             let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let Some((problem, matrix)) = problem(&mut rng) else {
                 continue;
             };
             valid += 1;
+            with_loads += usize::from(problem.resources().iter().any(|r| r.loads.is_some()));
             for rule in 0..3 {
                 let now = dispatcher(rule, matrix, false).schedule(&problem, 0);
                 let reference = dispatcher(rule, matrix, true).schedule(&problem, 0);
@@ -971,8 +991,17 @@ mod tests {
                     format!("{reference:?}"),
                     "seed {seed} rule {rule}"
                 );
+                assert!(
+                    !now.violations.iter().any(|v| matches!(
+                        v.violation_type,
+                        ViolationType::JoinedRunningLoad | ViolationType::MixedLoad
+                    )),
+                    "seed {seed} rule {rule}: {:?}",
+                    now.violations
+                );
             }
         }
+        assert!(with_loads > 20, "only {with_loads} problems with loads");
         assert!(valid > 200, "only {valid} of 260 problems were valid");
     }
 

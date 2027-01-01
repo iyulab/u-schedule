@@ -136,6 +136,12 @@ pub enum ViolationType {
     DurationTooShort,
     /// An activity starts before its task's release time.
     EarlyStart,
+    /// An activity runs on a resource while a load it is not part of runs
+    /// there ([`Resource::loads`](super::Resource::loads)).
+    JoinedRunningLoad,
+    /// A load holds tasks of more than one category on a resource that keeps
+    /// them apart ([`Loads::same_category`](super::Loads::same_category)).
+    MixedLoad,
     /// Domain-specific violation.
     Custom(String),
 }
@@ -300,6 +306,26 @@ impl Violation {
             entity_id: activity_id.into(),
             message: message.into(),
             severity: 90,
+        }
+    }
+
+    /// Creates a joined-running-load violation.
+    pub fn joined_running_load(activity_id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            violation_type: ViolationType::JoinedRunningLoad,
+            entity_id: activity_id.into(),
+            message: message.into(),
+            severity: 90,
+        }
+    }
+
+    /// Creates a mixed-load violation.
+    pub fn mixed_load(resource_id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            violation_type: ViolationType::MixedLoad,
+            entity_id: resource_id.into(),
+            message: message.into(),
+            severity: 80,
         }
     }
 

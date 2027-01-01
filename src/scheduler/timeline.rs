@@ -1,5 +1,8 @@
 //! Capacity- and calendar-aware booking ledger for a single resource.
 //!
+//! A resource that runs [loads](Resource::loads) is booked whole: the
+//! dispatcher gives every activity a load of its own.
+//!
 //! Backbone of the enforcing scheduler: answers "when can a duration-d
 //! interval start on this resource, at or after t?" honoring the
 //! resource's availability calendar and unit capacity.
@@ -27,7 +30,11 @@ use crate::models::{joint_resumable, Calendar, Resource, TimeWindow, WorkingTime
 pub struct ResourceTimeline {
     /// Resource this timeline tracks.
     pub resource_id: String,
+    /// The resource's capacity: the most units one booking may ask for.
     capacity: i32,
+    /// Units that can be booked at once: the capacity, or 1 on a resource
+    /// booked whole.
+    at_once: i32,
     calendar: Option<Calendar>,
     /// `calendar`, laid out to be searched.
     working: Option<WorkingTime>,
@@ -47,6 +54,10 @@ impl ResourceTimeline {
     pub fn new(resource: &Resource) -> Self {
         Self {
             resource_id: resource.id.clone(),
+            at_once: match resource.loads {
+                Some(_) => 1,
+                None => resource.capacity.max(1),
+            },
             capacity: resource.capacity.max(1),
             calendar: resource.calendar.clone(),
             working: resource.calendar.as_ref().map(WorkingTime::new),
@@ -72,6 +83,15 @@ impl ResourceTimeline {
         cal_ok && self.capacity_ok(start_ms, end_ms, units)
     }
 
+    /// What a booking asking for `units` takes: all of a resource booked whole.
+    fn taken(&self, units: i32) -> i32 {
+        if self.capacity > self.at_once {
+            units.min(self.at_once)
+        } else {
+            units
+        }
+    }
+
     /// Earliest start >= from_ms where duration_ms of `units` fits, or None
     /// if the calendar can never contain the duration or `units` exceeds the
     /// capacity.
@@ -84,7 +104,7 @@ impl ResourceTimeline {
             if let Some(working) = &self.working {
                 t = working.earliest(t, duration_ms)?;
             }
-            if self.capacity == 1 {
+            if self.at_once == 1 {
                 let gap = self.earliest_gap(t, duration_ms);
                 if gap == t || self.working.is_none() {
                     return Some(gap);
@@ -132,7 +152,7 @@ impl ResourceTimeline {
         if self.capacity_ok(start_ms, end_ms, units) {
             return None;
         }
-        if self.capacity == 1 {
+        if self.at_once == 1 {
             // Every booking that starts before the span's end starts before a later one's.
             let before_end = self.bookings.partition_point(|(b, _)| b.start_ms < end_ms);
             return Some(self.latest_end_to[before_end - 1]);
@@ -168,8 +188,14 @@ impl ResourceTimeline {
             .bookings
             .partition_point(|(b, _)| b.start_ms <= start_ms);
         self.bookings
-            .insert(at, (TimeWindow::new(start_ms, end_ms), units));
-        self.booked += (end_ms - start_ms) * i64::from(units);
+            .insert(at, (TimeWindow::new(start_ms, end_ms), self.taken(units)));
+        // Booked whole, the resource is as busy as with all of its units taken.
+        let busy = if self.capacity > self.at_once {
+            self.capacity
+        } else {
+            units
+        };
+        self.booked += (end_ms - start_ms) * i64::from(busy);
         self.latest_end_to.truncate(at);
         let mut latest = at
             .checked_sub(1)
@@ -272,7 +298,8 @@ impl ResourceTimeline {
         self.capacity == 1 && self.calendar.is_none()
     }
 
-    /// Units that can be booked at once.
+    /// The resource's capacity: the most units one booking can ask for, and,
+    /// unless the resource runs loads, the most booked at once.
     pub fn capacity(&self) -> i32 {
         self.capacity
     }
@@ -280,11 +307,11 @@ impl ResourceTimeline {
     /// The units booked at once over [start, end), plus `units`, stay within
     /// capacity.
     fn capacity_ok(&self, start_ms: i64, end_ms: i64, units: i32) -> bool {
-        let room = self.capacity - units;
-        if room < 0 {
+        if units > self.capacity {
             return false;
         }
-        if self.capacity == 1 {
+        let room = self.at_once - self.taken(units);
+        if self.at_once == 1 {
             return !self.overlapped(start_ms, end_ms);
         }
         let overlapping = || self.overlapping(start_ms, end_ms);
@@ -322,6 +349,22 @@ mod tests {
                 })
             })
             .expect("the end of the last booking is free")
+    }
+
+    #[test]
+    fn a_resource_that_runs_loads_is_booked_whole() {
+        let oven = Resource::new("OVEN", "Oven")
+            .with_capacity(4)
+            .with_loads(crate::models::Loads::default());
+        let mut tl = ResourceTimeline::new(&oven);
+        assert_eq!(tl.capacity(), 4);
+        assert_eq!(tl.earliest_fit(0, 100, 5), None);
+        assert_eq!(tl.earliest_fit(0, 100, 4), Some(0));
+        tl.book(0, 100, 1);
+        assert!(!tl.is_free(50, 150, 1));
+        assert_eq!(tl.earliest_fit(0, 100, 3), Some(100));
+        assert_eq!(tl.booked_ms(), 400);
+        assert!(!tl.is_plain_unit());
     }
 
     #[test]

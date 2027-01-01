@@ -65,8 +65,9 @@ pub enum Unstated {
         /// The activity.
         activity_id: String,
     },
-    /// A resource that could carry two of its activities at once: the model
-    /// runs them one after another.
+    /// A resource that could carry two of its activities at once, each in its
+    /// own time or together in a [load](crate::models::Resource::loads): the
+    /// model runs them one after another.
     Capacity {
         /// The resource.
         resource_id: String,
