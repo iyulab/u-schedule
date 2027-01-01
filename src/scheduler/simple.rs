@@ -44,8 +44,8 @@
 //! revisited", *EJOR* 90(2) — the parallel (non-delay) scheme with priority
 //! rules.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use super::timeline::ResourceTimeline;
 use crate::dispatching::policy::SharedPolicy;
@@ -53,6 +53,7 @@ use crate::dispatching::{
     comes_before, rules, ContextFields, Decision, RuleEngine, RulePolicy, SchedulingContext,
     DEFAULT_EPSILON,
 };
+use crate::fast_map::FastMap;
 use crate::models::{
     transport_between, Activity, Assignment, Loads, Part, Resource, Schedule, Task, TimeOnlySpan,
     TransitionMatrixCollection,
@@ -359,20 +360,32 @@ impl SimpleScheduler {
     /// decided (the pinned ones first), no violation reported. A search that places the same
     /// problem over and over needs the check only of the schedule it hands back.
     pub(crate) fn place_all(&self, problem: &Problem, start_time_ms: i64) -> Schedule {
-        let (tasks, resources) = (problem.tasks(), problem.resources());
-        let mut schedule = Schedule::new();
-        let mut timelines: HashMap<String, ResourceTimeline> = resources
-            .iter()
-            .map(|r| (r.id.clone(), ResourceTimeline::new(r)))
-            .collect();
+        self.place_prepared(&Prepared::new(problem), start_time_ms, Schedule::new())
+    }
+
+    /// [`place_all`](Self::place_all) of a problem looked up already: what a search that places
+    /// the same problem many times calls.
+    pub(crate) fn place_prepared<'p, R: Record>(
+        &'p self,
+        prepared: &'p Prepared,
+        start_time_ms: i64,
+        mut record: R,
+    ) -> R {
+        let Prepared {
+            tasks,
+            resources,
+            own,
+            position,
+            pools,
+            eligible,
+            start_reads,
+            unbooked,
+            open_end,
+        } = prepared;
+        let (tasks, resources) = (*tasks, *resources);
+        let start_reads = start_reads.as_deref().unwrap_or(eligible);
+        let mut timelines = unbooked.clone();
         let mut last_run = LastRun::default();
-        // The working time of each activity with a calendar of its own, as a
-        // timeline nothing books.
-        let own: HashMap<&str, ResourceTimeline> = tasks
-            .iter()
-            .flat_map(|t| &t.activities)
-            .filter_map(|a| Some((a.id.as_str(), own_timeline(a)?)))
-            .collect();
 
         // Fixed-assignment seeding: index pins by activity, pre-book their
         // resources, and emit them verbatim. Pins are opaque reservations —
@@ -399,7 +412,7 @@ impl SimpleScheduler {
             if let Some(tl) = timelines.get_mut(&pin.resource_id) {
                 tl.book(pin.start_ms, pin.end_ms, usage); // 선점 예약 (자원 미상이면 feasibility가 보고)
             }
-            schedule.add_assignment(pin.clone());
+            record.pinned(pin);
         }
         last_run.pin(&self.fixed, tasks, resources, &self.transition_matrices);
 
@@ -413,65 +426,39 @@ impl SimpleScheduler {
             .collect();
         // Per task: the resources its last placed activity ran on, which the
         // work moves on from (`Resource::transport_ms`).
-        let mut came_from: Vec<Vec<String>> = vec![Vec::new(); tasks.len()];
+        let mut came_from: Vec<Vec<&'p str>> = vec![Vec::new(); tasks.len()];
         // Per task: the span of its previous step, which a step that
         // overlaps it (`Activity::overlap`) is bounded by — `None` once a
         // step is left unplaced.
         let mut previous: Vec<Option<(i64, i64)>> = vec![None; tasks.len()];
 
-        // The resources each requirement accepts, by task and step, read once from the names it
-        // lists; and the ones each activity may run on, as sets (WINQ asks whether two meet).
-        let position: HashMap<&str, usize> = resources
+        // Per task: when its offer starts (`NO_OFFER` if it makes none), kept until a booking
+        // on a resource it `reads` can change it, and the placement behind it where finding
+        // the start took one. The others' starts are found without placing the activity
+        // ([`proposal`]).
+        let mut starts: Vec<i64> = vec![NO_OFFER; tasks.len()];
+        let mut kept: Vec<Option<Placement<'p>>> = vec![None; tasks.len()];
+        let mut reads = ResourceSets::empty(tasks.len(), resources.len());
+        // Per task: whether its start can only move later, and is not looked up again after a
+        // booking before it is among the earliest; and whether that is so of it now.
+        let mut only_later: Vec<bool> = vec![false; tasks.len()];
+        let mut stale: Vec<bool> = vec![false; tasks.len()];
+        // When the last booking ends, and how many there are.
+        let mut booked_to = self
+            .fixed
             .iter()
-            .enumerate()
-            .map(|(k, r)| (r.id.as_str(), k))
-            .collect();
-        let pools: Vec<Vec<Vec<Vec<usize>>>> = tasks
-            .iter()
-            .map(|t| {
-                t.activities
-                    .iter()
-                    .map(|a| pools_of(a, resources, &position))
-                    .collect()
-            })
-            .collect();
-        let eligible: Vec<Vec<ResourceSet>> = pools
-            .iter()
-            .map(|steps| {
-                steps
-                    .iter()
-                    .map(|pools| ResourceSet::of(resources.len(), pools.iter().flatten().copied()))
-                    .collect()
-            })
-            .collect();
-        // The resources a booking on which can move the start of each activity's
-        // offer: the ones it may run on and the companions they hold.
-        let start_reads: Cow<[Vec<ResourceSet>]> =
-            if resources.iter().all(|r| r.companions.is_empty()) {
-                Cow::Borrowed(&eligible[..])
-            } else {
-                Cow::Owned(
-                    eligible
-                        .iter()
-                        .map(|steps| {
-                            steps
-                                .iter()
-                                .map(|set| set.with_companions(resources, &position))
-                                .collect()
-                        })
-                        .collect(),
-                )
-            };
-        // Per task: its offer, kept until a booking can change it, and the
-        // resources whose booking can (`Self::read_by`).
-        let mut kept: Vec<Option<(Placement, Vec<&str>)>> = vec![None; tasks.len()];
-        // Per task: the start its offer would have, found without placing the activity, kept
-        // until a booking on a resource the activity may use can change it ([`proposal`]).
+            .map(|p| p.end_ms)
+            .max()
+            .unwrap_or(i64::MIN);
+        let mut bookings = self.fixed.len();
+        // The tasks to ask for an offer, in order: each that has work left and no offer.
+        let mut asks: Vec<usize> = (0..tasks.len()).collect();
+        let mut asked: Vec<usize> = Vec::with_capacity(tasks.len());
         let cheap = self.cheap_offers.then(|| Cheap::new(self, resources));
         // Per task: what its offer's last search found, to go on from, and how many times each
         // resource has been booked, which says whether what a search found of it still holds.
         let mut memos: Vec<Option<Memo>> = tasks.iter().map(|_| None).collect();
-        let mut books = Books::new(resources);
+        let mut books = Books::new(resources, &timelines);
         // What the rules deciding read of the context: only that is built for a decision (a
         // policy reads it itself to choose the rules, so it gets all of it).
         let fields = match &self.rules {
@@ -500,24 +487,26 @@ impl SimpleScheduler {
             Rules::Keys(keys) => Some(keys),
             _ => ordered.as_ref(),
         };
-        let mut quick: Vec<Option<i64>> = vec![None; tasks.len()];
         // Every activity passed so far, with when it ended — `None` for one
         // left unplaced, which its successors go on without (as the next step
         // of its own task does). An activity waits for its `predecessors`
         // here; `validate_input` has refused the cycles that could leave one
         // waiting for ever.
-        let mut settled: HashMap<&str, Option<i64>> = HashMap::new();
+        let mut settled: FastMap<&str, Option<i64>> = FastMap::default();
 
         // The task a decision among `conflict` (positions in `offers`) goes to.
         let decide = |conflict: &[usize],
                       offers: &[(usize, i64)],
-                      timelines: &HashMap<String, ResourceTimeline>,
+                      timelines: &Timelines,
                       cursor: &[usize],
                       ready: &[i64]| {
+            if let Some(keys) = keys {
+                return lowest_key(keys, conflict.iter().map(|&k| offers[k].0), cursor);
+            }
             let context = decision_context(
                 fields,
                 tasks,
-                &eligible,
+                eligible,
                 timelines,
                 &fixed_by_activity,
                 cursor,
@@ -527,9 +516,6 @@ impl SimpleScheduler {
                 start_time_ms,
             );
             let candidates: Vec<usize> = conflict.iter().map(|&k| offers[k].0).collect();
-            if let Some(keys) = keys {
-                return lowest_key(keys, &candidates, cursor);
-            }
             let per_decision;
             let engine = match &self.rules {
                 Rules::Priority => &by_priority,
@@ -577,26 +563,23 @@ impl SimpleScheduler {
             })
         };
 
+        // Who offers, and from when, in the order of the tasks.
+        let mut offers: Vec<(usize, i64)> = Vec::with_capacity(tasks.len());
+        let mut conflict: Vec<usize> = Vec::with_capacity(tasks.len());
         loop {
-            // Who offers, and from when: the placements themselves stay in `kept` (a decision
-            // reads only the start of each, and takes the one placement it chooses).
-            let mut offers: Vec<(usize, i64)> = Vec::new();
-            for (i, task) in tasks.iter().enumerate() {
-                if let Some(start) = quick[i] {
-                    offers.push((i, start));
-                    continue;
-                }
-                if let Some((placement, _)) = &kept[i] {
-                    offers.push((i, placement.start_ms));
-                    continue;
-                }
+            asks.sort_unstable();
+            std::mem::swap(&mut asks, &mut asked);
+            asks.clear();
+            for &i in &asked {
+                let task = &tasks[i];
+                (starts[i], stale[i]) = (NO_OFFER, false);
                 while let Some(activity) = task.activities.get(cursor[i]) {
                     if let Some(pins) = fixed_by_activity.get(activity.id.as_str()) {
                         // 고정 activity: SGS 스킵, 후속 커서를 pin end 이후로 전진
                         let pin_end = pins.iter().map(|p| p.end_ms).max().unwrap_or(ready[i]);
                         let pin_start = pins.iter().map(|p| p.start_ms).min().unwrap_or(pin_end);
                         ready[i] = ready[i].max(pin_end);
-                        came_from[i] = pins.iter().map(|p| p.resource_id.clone()).collect();
+                        came_from[i] = pins.iter().map(|p| p.resource_id.as_str()).collect();
                         previous[i] = Some((pin_start, pin_end));
                         settled.insert(&activity.id, Some(pin_end));
                         cursor[i] += 1;
@@ -624,6 +607,7 @@ impl SimpleScheduler {
                     }
                     if waits {
                         // Asked again once a booking settles more activities.
+                        asks.push(i);
                         break;
                     }
                     if activity.resource_requirements.is_empty() {
@@ -645,10 +629,7 @@ impl SimpleScheduler {
                         };
                         let mut end_ms = None;
                         if let Some((start, end)) = span {
-                            schedule.time_only.push(
-                                TimeOnlySpan::new(&activity.id, &task.id, start, end)
-                                    .with_sequence(cursor[i] as i32 + 1),
-                            );
+                            record.time_only(i, task, cursor[i], (start, end));
                             ready[i] = end;
                             end_ms = Some(end);
                         }
@@ -682,8 +663,9 @@ impl SimpleScheduler {
                         };
                         match found {
                             Start::At(start) => {
-                                quick[i] = Some(start);
-                                offers.push((i, start));
+                                starts[i] = start;
+                                only_later[i] = memos[i].is_some();
+                                reads.set(i, &start_reads[i][cursor[i]]);
                                 break;
                             }
                             Start::Never => {
@@ -708,8 +690,11 @@ impl SimpleScheduler {
                     ) {
                         Some(placement) => {
                             let read = self.read_by(activity, &placement, among);
-                            offers.push((i, placement.start_ms));
-                            kept[i] = Some((placement, read));
+                            let read = read.iter().map(|&r| position[r]);
+                            reads.set(i, &ResourceSet::of(resources.len(), read));
+                            starts[i] = placement.start_ms;
+                            only_later[i] = false;
+                            kept[i] = Some(placement);
                             break;
                         }
                         // 충족 불가 — feasibility 검사가 RequirementUnfilled로 보고
@@ -721,7 +706,57 @@ impl SimpleScheduler {
                     }
                 }
             }
-            if offers.is_empty() {
+            if !any_loads {
+                // Non-delay: decide at the earliest start, among what can start then.
+                earliest(starts.iter().copied().enumerate(), &mut conflict);
+                if conflict.is_empty() {
+                    break;
+                }
+                let mut again = |i: usize, books: &mut Books| {
+                    let activity = &tasks[i].activities[cursor[i]];
+                    cheap.as_ref().zip(memos[i].as_mut()).and_then(|(c, memo)| {
+                        c.start_again(memo, activity, &timelines, resources, books)
+                    })
+                };
+                if let Some(keys) = keys {
+                    // By key only the one that wins matters: where it still starts now, the
+                    // others that do are behind it, and need not be looked up.
+                    let first = lowest_key(keys, conflict.iter().copied(), &cursor);
+                    let now = starts[first];
+                    if stale[first] && again(first, &mut books) == Some(now) {
+                        stale[first] = false;
+                    }
+                    if !stale[first] {
+                        conflict.clear();
+                        conflict.push(first);
+                    }
+                }
+                let mut looked_up = false;
+                for &i in &conflict {
+                    if !stale[i] {
+                        continue;
+                    }
+                    looked_up = true;
+                    match again(i, &mut books) {
+                        Some(start) => (starts[i], stale[i]) = (start, false),
+                        None => asks.push(i),
+                    }
+                }
+                if looked_up {
+                    continue;
+                }
+            }
+            if any_loads || keys.is_none() {
+                offers.clear();
+                offers.extend(
+                    starts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &start)| start != NO_OFFER)
+                        .map(|(i, &start)| (i, start)),
+                );
+            }
+            if any_loads && offers.is_empty() {
                 break;
             }
 
@@ -730,7 +765,7 @@ impl SimpleScheduler {
             let mut stuck = false;
             let natural = if any_loads && held.iter().any(Option::is_some) {
                 let natural = offers.clone();
-                let mut coming: HashMap<(usize, &str), bool> = HashMap::new();
+                let mut coming: FastMap<(usize, &str), bool> = FastMap::default();
                 for (i, start) in &mut offers {
                     let Some(hold) = &held[*i] else { continue };
                     let category = tasks[*i].category.as_str();
@@ -754,22 +789,26 @@ impl SimpleScheduler {
                 None
             };
 
-            // Non-delay: decide at the earliest start, among what can start then.
-            let now = offers
-                .iter()
-                .map(|&(_, start)| start)
-                .min()
-                .expect("offers is non-empty");
-            let conflict: Vec<usize> = offers
-                .iter()
-                .enumerate()
-                .filter(|(_, &(_, start))| start == now)
-                .map(|(k, _)| k)
-                .collect();
-            let chosen = decide(&conflict, &offers, &timelines, &cursor, &ready);
+            let chosen = if any_loads {
+                earliest(
+                    offers.iter().map(|&(_, start)| start).enumerate(),
+                    &mut conflict,
+                );
+                decide(&conflict, &offers, &timelines, &cursor, &ready)
+            } else if keys.is_some() {
+                conflict[0]
+            } else {
+                for i in &mut conflict {
+                    *i = offers
+                        .binary_search_by_key(i, |&(task, _)| task)
+                        .expect("a task that competes makes an offer");
+                }
+                decide(&conflict, &offers, &timelines, &cursor, &ready)
+            };
             if any_loads
                 && (held[chosen].is_some() || eligible[chosen][cursor[chosen]].meets(&run_loads))
             {
+                let now = offers[conflict[0]].1;
                 clock = clock.max(now);
                 let natural = natural.as_deref().unwrap_or(&offers);
                 let asking = |i: usize| {
@@ -824,7 +863,7 @@ impl SimpleScheduler {
                 let started = loop {
                     let (mut first, mut placement) = (chosen, offered.clone());
                     // Work already waiting for the same load may come before it.
-                    let on = Load::runs_on(&placement, resources, &position);
+                    let on = Load::runs_on(&placement, resources, position);
                     if let Some(on) = on.filter(|_| after_waiting) {
                         let at_now: Vec<(usize, i64)> = natural
                             .iter()
@@ -841,7 +880,7 @@ impl SimpleScheduler {
                             if before != first {
                                 let other = place(before);
                                 if other.start_ms <= now
-                                    && Load::runs_on(&other, resources, &position) == Some(on)
+                                    && Load::runs_on(&other, resources, position) == Some(on)
                                 {
                                     (first, placement) = (before, other);
                                 }
@@ -854,7 +893,7 @@ impl SimpleScheduler {
                         &placement,
                         resources,
                         &timelines,
-                        &position,
+                        position,
                         &self.transition_matrices,
                         &last_run,
                     );
@@ -916,7 +955,7 @@ impl SimpleScheduler {
                             let bookings = placement
                                 .selections
                                 .iter()
-                                .map(|(rid, _, usage)| (position[rid.as_str()], *usage))
+                                .map(|(rid, _, usage)| (position[rid], *usage))
                                 .collect();
                             (vec![(first, placement)], bookings)
                         }
@@ -928,56 +967,38 @@ impl SimpleScheduler {
                 };
                 let end = members[0].1.end_ms;
                 for &(r, units) in &bookings {
-                    timelines
-                        .get_mut(&resources[r].id)
-                        .expect("every resource has a timeline")
-                        .book(start, end, units);
-                    books.booked(r);
+                    let timeline = &mut timelines.ledgers[r];
+                    timeline.book(start, end, units);
+                    books.booked(r, timeline);
                 }
                 let booked = ResourceSet::of(resources.len(), bookings.iter().map(|&(r, _)| r));
                 for (i, placement) in members {
                     let (task, activity) = (&tasks[i], &tasks[i].activities[cursor[i]]);
-                    self.emit(
-                        &mut schedule,
-                        &mut last_run,
-                        task,
-                        activity,
-                        None,
-                        &placement,
-                    );
-                    (quick[i], kept[i], held[i]) = (None, None, None);
+                    record.placed(i, task, activity, None, &placement);
+                    self.remember(&mut last_run, task, &placement);
+                    (starts[i], kept[i], held[i]) = (NO_OFFER, None, None);
+                    asks.push(i);
                     ready[i] = end;
                     previous[i] = Some((start, end));
                     settled.insert(&activity.id, Some(end));
                     came_from[i] = placement.selections.into_iter().map(|s| s.0).collect();
                     cursor[i] += 1;
                 }
-                // The offers that read a resource just booked are made again.
-                for (j, offer) in quick.iter_mut().enumerate() {
-                    if offer.is_some() && start_reads[j][cursor[j]].meets(&booked) {
-                        *offer = None;
+                reads.meeting(&booked, |j| {
+                    if starts[j] != NO_OFFER {
+                        (starts[j], kept[j]) = (NO_OFFER, None);
+                        asks.push(j);
                     }
-                }
-                for offer in &mut kept {
-                    if offer
-                        .as_ref()
-                        .is_some_and(|(_, read)| read.iter().any(|r| booked.contains(position[r])))
-                    {
-                        *offer = None;
-                    }
-                }
+                });
                 continue;
             }
 
-            let k = offers
-                .iter()
-                .position(|(i, _)| *i == chosen)
-                .expect("the chosen task made an offer");
-            let (i, _) = offers.swap_remove(k);
+            let i = chosen;
             let (task, activity) = (&tasks[i], &tasks[i].activities[cursor[i]]);
-            let placement = match quick[i].take() {
+            let placement = match kept[i].take() {
+                Some(placement) => placement,
                 // Its start was found without placing it: place it now, where it said.
-                Some(start) => {
+                None => {
                     let placement = self
                         .place_ending_after(
                             activity,
@@ -994,10 +1015,9 @@ impl SimpleScheduler {
                             None,
                         )
                         .expect("a start found for an offer is the start of a placement");
-                    debug_assert_eq!(placement.start_ms, start);
+                    debug_assert_eq!(placement.start_ms, starts[i]);
                     placement
                 }
-                None => kept[i].take().expect("the chosen task made an offer").0,
             };
 
             // The activity whole, or each of its parts.
@@ -1012,74 +1032,56 @@ impl SimpleScheduler {
             };
             for (part, piece) in pieces {
                 for (resource_id, _, usage) in &piece.selections {
-                    let tl = timelines
-                        .get_mut(resource_id)
-                        .expect("selection references known resource");
+                    let at = position[resource_id];
+                    let tl = &mut timelines.ledgers[at];
                     tl.book(piece.start_ms, piece.end_ms, *usage);
                     // What an offer found of this resource is no longer known to hold.
-                    books.booked(position[resource_id.as_str()]);
+                    books.booked(at, tl);
                 }
-                self.emit(&mut schedule, &mut last_run, task, activity, part, piece);
+                record.placed(i, task, activity, part, piece);
+                self.remember(&mut last_run, task, piece);
             }
             // The offers that read a resource just booked are made again.
-            if cheap.is_some() {
-                let booked = ResourceSet::of(
-                    resources.len(),
-                    placement
-                        .selections
-                        .iter()
-                        .map(|(rid, _, _)| position[rid.as_str()]),
-                );
-                for (j, start) in quick.iter_mut().enumerate() {
-                    if start.is_some() && start_reads[j][cursor[j]].meets(&booked) {
-                        *start = None;
-                    }
+            starts[i] = NO_OFFER;
+            asks.push(i);
+            let booked = ResourceSet::of(
+                resources.len(),
+                placement.selections.iter().map(|(rid, _, _)| position[rid]),
+            );
+            booked_to = booked_to.max(placement.end_ms);
+            bookings += placement.selections.len();
+            let passes = bookings + open_end.stretches;
+            reads.meeting(&booked, |j| {
+                if starts[j] == NO_OFFER {
+                    return;
                 }
-            }
-            kept[i] = None;
-            for offer in kept.iter_mut() {
-                if offer.as_ref().is_some_and(|(_, read)| {
-                    read.iter()
-                        .any(|r| placement.selections.iter().any(|(s, _, _)| s == r))
-                }) {
-                    *offer = None;
+                let later = !any_loads && only_later[j] && passes < MAX_FIXED_POINT_ITERS;
+                let next = &tasks[j].activities[cursor[j]];
+                if later && open_end.holds(next, booked_to.max(ready[j])) {
+                    // It may start later than it did, and that is all: what it gave before is
+                    // a bound, and asking can wait until that is the earliest there is.
+                    stale[j] = true;
+                } else {
+                    (starts[j], kept[j]) = (NO_OFFER, None);
+                    asks.push(j);
                 }
-            }
+            });
             ready[i] = placement.end_ms;
             previous[i] = Some((placement.start_ms, placement.end_ms));
             settled.insert(&activity.id, Some(placement.end_ms));
             came_from[i] = placement
                 .selections
                 .iter()
-                .map(|(rid, _, _)| rid.clone())
+                .map(|&(rid, _, _)| rid)
                 .collect();
             cursor[i] += 1;
         }
-        schedule
+        record
     }
 
-    /// Writes `piece` of `activity` into the schedule, and what the resources
-    /// with a transition matrix are set up for after it.
-    fn emit(
-        &self,
-        schedule: &mut Schedule,
-        last_run: &mut LastRun,
-        task: &Task,
-        activity: &Activity,
-        part: Option<Part>,
-        piece: &Placement,
-    ) {
-        for (resource_id, setup_ms, _) in &piece.selections {
-            let mut assignment = Assignment::new(
-                &activity.id,
-                &task.id,
-                resource_id,
-                piece.start_ms,
-                piece.end_ms,
-            )
-            .with_setup(*setup_ms);
-            assignment.part = part;
-            schedule.add_assignment(assignment);
+    /// What the resources with a transition matrix are set up for after `piece`.
+    fn remember(&self, last_run: &mut LastRun, task: &Task, piece: &Placement) {
+        for (resource_id, _, _) in &piece.selections {
             let companion = piece.companions.contains(resource_id);
             if !companion && self.transition_matrices.has_matrix(resource_id) {
                 last_run.ran(resource_id, piece.start_ms, &task.category);
@@ -1109,7 +1111,7 @@ impl SimpleScheduler {
                 .any(|earlier| pool.iter().any(|r| earlier.contains(r)))
         });
         for r in (0..activity.resource_requirements.len()).flat_map(|k| among.accepted(k)) {
-            let held = placement.selections.iter().any(|(s, _, _)| s == &r.id);
+            let held = placement.selections.iter().any(|&(s, _, _)| s == r.id);
             if held || shared || self.transition_matrices.has_matrix(&r.id) {
                 for id in std::iter::once(&r.id).chain(&r.companions) {
                     if !read.contains(&id.as_str()) {
@@ -1127,18 +1129,18 @@ impl SimpleScheduler {
     /// ([`Overlap::earliest_end`](crate::models::Overlap::earliest_end)). An
     /// offer that ends too early is made again that much later.
     #[allow(clippy::too_many_arguments)]
-    fn place_ending_after(
+    fn place_ending_after<'r>(
         &self,
         activity: &Activity,
         task: &Task,
-        timelines: &HashMap<String, ResourceTimeline>,
+        timelines: &Timelines,
         own: Option<&ResourceTimeline>,
         last_run: &LastRun,
-        among: Among,
+        among: Among<'r>,
         ready: i64,
-        came_from: &[String],
+        came_from: &[&'r str],
         finish_floor: Option<i64>,
-    ) -> Option<Placement> {
+    ) -> Option<Placement<'r>> {
         let place = |ready: i64| {
             self.place_pieces(
                 activity, task, timelines, own, last_run, among, ready, came_from,
@@ -1151,14 +1153,10 @@ impl SimpleScheduler {
         // How far short of the floor (and the transport to where it runs) an
         // offer ends.
         let short = |p: &Placement| -> i64 {
-            let to: Vec<&str> = p
-                .selections
-                .iter()
-                .map(|(rid, _, _)| rid.as_str())
-                .collect();
+            let to: Vec<&str> = p.selections.iter().map(|&(rid, _, _)| rid).collect();
             let transport = transport_between(
                 |id| among.resources.iter().find(|r| r.id == id),
-                came_from.iter().map(String::as_str),
+                came_from.iter().copied(),
                 &to,
             );
             floor + transport - p.end_ms
@@ -1193,17 +1191,17 @@ impl SimpleScheduler {
     /// start and how fast it runs there — a resource free later gets less
     /// (Xing & Zhang 2000, splitting on parallel machines).
     #[allow(clippy::too_many_arguments)]
-    fn place_pieces(
+    fn place_pieces<'r>(
         &self,
         activity: &Activity,
         task: &Task,
-        timelines: &HashMap<String, ResourceTimeline>,
+        timelines: &Timelines,
         own: Option<&ResourceTimeline>,
         last_run: &LastRun,
-        among: Among,
+        among: Among<'r>,
         ready: i64,
-        came_from: &[String],
-    ) -> Option<Placement> {
+        came_from: &[&'r str],
+    ) -> Option<Placement<'r>> {
         let whole = self.place_activity(
             activity, task, timelines, own, last_run, among, ready, came_from,
         );
@@ -1242,18 +1240,18 @@ impl SimpleScheduler {
     /// after another, each with the ones before it booked. `None` when a
     /// part cannot be placed.
     #[allow(clippy::too_many_arguments)]
-    fn place_parts(
+    fn place_parts<'r>(
         &self,
         activity: &Activity,
         task: &Task,
-        timelines: &HashMap<String, ResourceTimeline>,
+        timelines: &Timelines,
         own: Option<&ResourceTimeline>,
         last_run: &LastRun,
-        among: Among,
+        among: Among<'r>,
         ready: i64,
-        came_from: &[String],
+        came_from: &[&'r str],
         works: &[i64],
-    ) -> Option<Placement> {
+    ) -> Option<Placement<'r>> {
         let mut timelines = timelines.clone();
         let mut last_run = last_run.clone();
         let mut parts: Vec<(Part, Placement)> = Vec::with_capacity(works.len());
@@ -1279,8 +1277,8 @@ impl SimpleScheduler {
         }
         let start_ms = parts.iter().map(|(_, at)| at.start_ms).min()?;
         let end_ms = parts.iter().map(|(_, at)| at.end_ms).max()?;
-        let mut selections: Vec<(String, i64, i32)> = Vec::new();
-        let mut companions: Vec<String> = Vec::new();
+        let mut selections: Vec<(&'r str, i64, i32)> = Vec::new();
+        let mut companions: Vec<&'r str> = Vec::new();
         for (_, at) in &parts {
             selections.extend(at.selections.iter().cloned());
             companions.extend(at.companions.iter().cloned());
@@ -1300,17 +1298,17 @@ impl SimpleScheduler {
     /// resources its task's previous activity ran on (`came_from`, by
     /// [`Resource::transport_ms`]).
     #[allow(clippy::too_many_arguments)]
-    fn place_activity(
+    fn place_activity<'r>(
         &self,
         activity: &Activity,
         task: &Task,
-        timelines: &HashMap<String, ResourceTimeline>,
+        timelines: &Timelines,
         own: Option<&ResourceTimeline>,
         last_run: &LastRun,
-        among: Among,
+        among: Among<'r>,
         ready: i64,
-        came_from: &[String],
-    ) -> Option<Placement> {
+        came_from: &[&'r str],
+    ) -> Option<Placement<'r>> {
         self.place_activity_from(
             activity,
             task,
@@ -1327,18 +1325,18 @@ impl SimpleScheduler {
     /// [`place_activity`](Self::place_activity), starting no earlier than
     /// `not_before`.
     #[allow(clippy::too_many_arguments)]
-    fn place_activity_from(
+    fn place_activity_from<'r>(
         &self,
         activity: &Activity,
         task: &Task,
-        timelines: &HashMap<String, ResourceTimeline>,
+        timelines: &Timelines,
         own: Option<&ResourceTimeline>,
         last_run: &LastRun,
-        among: Among,
+        among: Among<'r>,
         ready: i64,
-        came_from: &[String],
+        came_from: &[&'r str],
         not_before: i64,
-    ) -> Option<Placement> {
+    ) -> Option<Placement<'r>> {
         let resources = among.resources;
         let ready = activity.release_time.map_or(ready, |r| ready.max(r));
         let lookup = |id: &str| resources.iter().find(|r| r.id == id);
@@ -1347,7 +1345,7 @@ impl SimpleScheduler {
             .any(|id| lookup(id).is_some_and(|r| !r.transport_ms.is_empty()));
         let arrival = |rid: &str| -> i64 {
             if moves {
-                ready + transport_between(lookup, came_from.iter().map(String::as_str), &[rid])
+                ready + transport_between(lookup, came_from.iter().copied(), &[rid])
             } else {
                 ready
             }
@@ -1374,14 +1372,14 @@ impl SimpleScheduler {
         // the one that processes faster is taken (non-delay first, then the
         // shorter processing).
         let mut t = ready.max(not_before);
-        let mut selections: Vec<(&str, i32)> = Vec::new();
-        let mut fits: Vec<(i64, i64, &str)> = Vec::new();
+        let mut selections: Vec<(&'r str, i32)> = Vec::new();
+        let mut fits: Vec<(i64, i64, &'r str)> = Vec::new();
         for _ in 0..MAX_FIXED_POINT_ITERS {
             selections.clear();
             let mut t_next = t;
             for (k, req) in activity.resource_requirements.iter().enumerate() {
                 fits.clear();
-                fits.extend(among.accepted(k).filter_map(|r| {
+                fits.extend(among.placed(k).filter_map(|(at, r)| {
                     let rid = r.id.as_str();
                     let d = activity.duration_on([rid]);
                     let mut from = t.max(arrival(rid));
@@ -1398,8 +1396,15 @@ impl SimpleScheduler {
                     // the resource is set up for the pin's work.
                     let fit = loop {
                         let span = setup_for(rid, from, d.setup_ms) + d.process_ms + d.teardown_ms;
-                        let fit =
-                            earliest_start_on(r, usage, from, span, activity.resumable, timelines);
+                        let fit = earliest_start_on(
+                            at,
+                            r,
+                            usage,
+                            from,
+                            span,
+                            activity.resumable,
+                            timelines,
+                        );
                         match (fit, last_run.next_pin(rid, from)) {
                             (fit, Some(pin)) if fit.is_none_or(|fit| fit >= pin) => from = pin,
                             (fit, _) => break fit?,
@@ -1426,13 +1431,13 @@ impl SimpleScheduler {
         // Phase 2: the time on the chosen resources together, with a common
         // span D (the largest setup), re-checked on every resource.
         let time = activity.duration_on(selections.iter().map(|&(rid, _)| rid));
-        let mut selections: Vec<(String, i64, i32)> = selections
+        let mut selections: Vec<(&'r str, i64, i32)> = selections
             .into_iter()
-            .map(|(rid, usage)| (rid.to_string(), 0, usage))
+            .map(|(rid, usage)| (rid, 0, usage))
             .collect();
         let runs_on = selections.len();
         // The setups when it starts at `t`, and the span they make.
-        let set_up = |selections: &mut Vec<(String, i64, i32)>, t: i64| -> i64 {
+        let set_up = |selections: &mut Vec<(&'r str, i64, i32)>, t: i64| -> i64 {
             for (rid, setup, _) in &mut selections[..runs_on] {
                 *setup = setup_for(rid, t, time.setup_ms);
             }
@@ -1441,19 +1446,19 @@ impl SimpleScheduler {
         };
         // The resources chosen hold their companions for the same span; a
         // companion has no setup of its own and does not change the time.
-        let mut companions: Vec<String> = Vec::new();
+        let mut companions: Vec<&'r str> = Vec::new();
         for c in selections
             .iter()
             .filter(|_| any_companions)
             .flat_map(|(rid, _, _)| companions_of(rid, resources))
         {
-            if selections.iter().all(|(s, _, _)| s != c) && !companions.contains(c) {
-                companions.push(c.clone());
+            if selections.iter().all(|(s, _, _)| s != c) && !companions.contains(&c.as_str()) {
+                companions.push(c);
             }
         }
-        selections.extend(companions.iter().map(|c| (c.clone(), 0, 1)));
+        selections.extend(companions.iter().map(|&c| (c, 0, 1)));
         // Until when those setups hold.
-        let next_pin = |selections: &[(String, i64, i32)], t: i64| {
+        let next_pin = |selections: &[(&'r str, i64, i32)], t: i64| {
             let pins = selections[..runs_on]
                 .iter()
                 .filter_map(|(rid, _, _)| last_run.next_pin(rid, t));
@@ -1508,14 +1513,14 @@ impl SimpleScheduler {
     /// runs while every selected resource is in working time, pausing
     /// otherwise, with every selected resource free throughout
     /// ([`Activity::resumable`]).
-    fn place_resumable(
-        timelines: &HashMap<String, ResourceTimeline>,
+    fn place_resumable<'r>(
+        timelines: &Timelines,
         own: Option<&ResourceTimeline>,
-        selections: Vec<(String, i64, i32)>,
-        companions: Vec<String>,
+        selections: Vec<(&'r str, i64, i32)>,
+        companions: Vec<&'r str>,
         t: i64,
         work_ms: i64,
-    ) -> Option<Placement> {
+    ) -> Option<Placement<'r>> {
         let selected: Vec<(&ResourceTimeline, i32)> = selections
             .iter()
             .map(|(rid, _, _)| {
@@ -1607,20 +1612,305 @@ fn time_only_span(
     }
 }
 
+/// The start of a task that makes no offer: it is done, or waits for another's.
+const NO_OFFER: i64 = i64::MAX;
+
+/// The ledger of every resource, in the order of the problem's resources.
+#[derive(Clone, Default)]
+struct Timelines {
+    ledgers: Vec<ResourceTimeline>,
+    /// Where each resource stands, by id. The copies share it.
+    position: Arc<FastMap<String, usize>>,
+}
+
+impl Timelines {
+    fn of(resources: &[Resource]) -> Self {
+        resources.iter().map(ResourceTimeline::new).collect()
+    }
+
+    fn get(&self, id: &str) -> Option<&ResourceTimeline> {
+        Some(&self.ledgers[*self.position.get(id)?])
+    }
+
+    fn get_mut(&mut self, id: &str) -> Option<&mut ResourceTimeline> {
+        Some(&mut self.ledgers[*self.position.get(id)?])
+    }
+}
+
+impl FromIterator<ResourceTimeline> for Timelines {
+    fn from_iter<I: IntoIterator<Item = ResourceTimeline>>(ledgers: I) -> Self {
+        let ledgers: Vec<ResourceTimeline> = ledgers.into_iter().collect();
+        let places = ledgers.iter().enumerate();
+        let position = places.map(|(k, l)| (l.resource_id.clone(), k)).collect();
+        Self {
+            ledgers,
+            position: Arc::new(position),
+        }
+    }
+}
+
+/// The time every resource works through to the end: whatever starts in it after the last
+/// booking is in nobody's way, so an activity that fits there can always be placed.
+struct OpenEnd {
+    from: i64,
+    to: i64,
+    /// The stretches of working time of all the resources.
+    stretches: usize,
+}
+
+impl OpenEnd {
+    fn of<'t>(timelines: impl Iterator<Item = &'t ResourceTimeline>) -> Self {
+        let mut open = Self {
+            from: i64::MIN,
+            to: i64::MAX,
+            stretches: 0,
+        };
+        for working in timelines.filter_map(ResourceTimeline::working) {
+            let (from, to) = working.last_stretch().unwrap_or((i64::MAX, i64::MIN));
+            open.from = open.from.max(from);
+            open.to = open.to.min(to);
+            open.stretches += working.stretches();
+        }
+        open
+    }
+
+    /// Whether `activity`, ready and with every resource free from `free` on, fits in it.
+    fn holds(&self, activity: &Activity, free: i64) -> bool {
+        let from = activity
+            .release_time
+            .unwrap_or(free)
+            .max(free)
+            .max(self.from);
+        let d = activity.duration;
+        from.checked_add(d.setup_ms + d.process_ms + d.teardown_ms)
+            .is_some_and(|end| end <= self.to)
+    }
+}
+
+/// Puts into `at` the places of the earliest of `starts`, in order; none where nobody offers.
+fn earliest(starts: impl Iterator<Item = (usize, i64)>, at: &mut Vec<usize>) {
+    at.clear();
+    let mut now = NO_OFFER;
+    for (k, start) in starts {
+        if start < now {
+            now = start;
+            at.clear();
+        }
+        if start == now && start != NO_OFFER {
+            at.push(k);
+        }
+    }
+}
+
+/// What a placement leaves behind: the whole schedule, or for a search only what its cost is
+/// made of ([`Ends`]).
+pub(crate) trait Record {
+    /// A pin, before anything is placed.
+    fn pinned(&mut self, pin: &Assignment);
+    /// The `i`-th task's `activity`, or a part of it, on its resources.
+    fn placed(
+        &mut self,
+        i: usize,
+        task: &Task,
+        activity: &Activity,
+        part: Option<Part>,
+        piece: &Placement,
+    );
+    /// The `i`-th task's activity at `step`, which holds no resource.
+    fn time_only(&mut self, i: usize, task: &Task, step: usize, span: (i64, i64));
+}
+
+impl Record for Schedule {
+    fn pinned(&mut self, pin: &Assignment) {
+        self.add_assignment(pin.clone());
+    }
+
+    fn placed(
+        &mut self,
+        _: usize,
+        task: &Task,
+        activity: &Activity,
+        part: Option<Part>,
+        piece: &Placement,
+    ) {
+        for (resource_id, setup_ms, _) in &piece.selections {
+            let mut assignment = Assignment::new(
+                &activity.id,
+                &task.id,
+                *resource_id,
+                piece.start_ms,
+                piece.end_ms,
+            )
+            .with_setup(*setup_ms);
+            assignment.part = part;
+            self.add_assignment(assignment);
+        }
+    }
+
+    fn time_only(&mut self, _: usize, task: &Task, step: usize, (start, end): (i64, i64)) {
+        self.time_only.push(
+            TimeOnlySpan::new(&task.activities[step].id, &task.id, start, end)
+                .with_sequence(step as i32 + 1),
+        );
+    }
+}
+
+/// When the work ends, and nothing else of the schedule.
+pub(crate) struct Ends<'a> {
+    tasks: &'a [Task],
+    /// By task, in the problem's order; `None` while nothing of it is placed.
+    of_task: Vec<Option<i64>>,
+    /// The latest of all, an external booking's included.
+    latest: Option<i64>,
+}
+
+impl<'a> Ends<'a> {
+    pub(crate) fn of(tasks: &'a [Task]) -> Self {
+        Self {
+            tasks,
+            of_task: vec![None; tasks.len()],
+            latest: None,
+        }
+    }
+
+    /// The makespan, as [`Schedule::makespan_ms`] has it.
+    pub(crate) fn makespan_ms(&self) -> i64 {
+        self.latest.unwrap_or(0)
+    }
+
+    /// The tardiness of every task placed, added up.
+    pub(crate) fn tardiness_ms(&self) -> i64 {
+        self.tasks
+            .iter()
+            .zip(&self.of_task)
+            .filter_map(|(task, end)| Some(task.tardiness_ms((*end)?)))
+            .sum()
+    }
+
+    fn ends(&mut self, i: Option<usize>, end_ms: i64) {
+        self.latest = self.latest.max(Some(end_ms));
+        if let Some(i) = i {
+            self.of_task[i] = self.of_task[i].max(Some(end_ms));
+        }
+    }
+}
+
+impl Record for Ends<'_> {
+    fn pinned(&mut self, pin: &Assignment) {
+        let of = self.tasks.iter().position(|t| t.id == pin.task_id);
+        self.ends(of, pin.end_ms);
+    }
+
+    fn placed(&mut self, i: usize, _: &Task, _: &Activity, _: Option<Part>, piece: &Placement) {
+        self.ends(Some(i), piece.end_ms);
+    }
+
+    fn time_only(&mut self, i: usize, _: &Task, _: usize, (_, end): (i64, i64)) {
+        self.ends(Some(i), end);
+    }
+}
+
+/// What placing a problem looks up in it, found once however many times it is placed.
+pub(crate) struct Prepared<'a> {
+    tasks: &'a [Task],
+    resources: &'a [Resource],
+    /// The working time of each activity with a calendar of its own, as a timeline nothing
+    /// books.
+    own: FastMap<&'a str, ResourceTimeline>,
+    /// Where each resource stands among the problem's.
+    position: FastMap<&'a str, usize>,
+    /// The resources each requirement accepts, by task and step, read from the names it lists.
+    pools: Vec<Vec<Vec<Vec<usize>>>>,
+    /// The ones each activity may run on, as sets (WINQ asks whether two meet).
+    eligible: Vec<Vec<ResourceSet>>,
+    /// The resources a booking on which can move the start of each activity's offer, where that
+    /// is more than `eligible`: the companions they hold as well.
+    start_reads: Option<Vec<Vec<ResourceSet>>>,
+    /// Every resource's ledger before anything is booked.
+    unbooked: Timelines,
+    open_end: OpenEnd,
+}
+
+impl<'a> Prepared<'a> {
+    pub(crate) fn new(problem: &'a Problem) -> Self {
+        let (tasks, resources) = (problem.tasks(), problem.resources());
+        let position: FastMap<&str, usize> = resources
+            .iter()
+            .enumerate()
+            .map(|(k, r)| (r.id.as_str(), k))
+            .collect();
+        let pools: Vec<Vec<Vec<Vec<usize>>>> = tasks
+            .iter()
+            .map(|t| {
+                t.activities
+                    .iter()
+                    .map(|a| pools_of(a, resources, &position))
+                    .collect()
+            })
+            .collect();
+        let eligible: Vec<Vec<ResourceSet>> = pools
+            .iter()
+            .map(|steps| {
+                steps
+                    .iter()
+                    .map(|pools| ResourceSet::of(resources.len(), pools.iter().flatten().copied()))
+                    .collect()
+            })
+            .collect();
+        let held = resources.iter().any(|r| !r.companions.is_empty());
+        let start_reads = held.then(|| {
+            eligible
+                .iter()
+                .map(|steps| {
+                    steps
+                        .iter()
+                        .map(|set| set.with_companions(resources, &position))
+                        .collect()
+                })
+                .collect()
+        });
+        let unbooked = Timelines::of(resources);
+        Self {
+            tasks,
+            resources,
+            own: tasks
+                .iter()
+                .flat_map(|t| &t.activities)
+                .filter_map(|a| Some((a.id.as_str(), own_timeline(a)?)))
+                .collect(),
+            position,
+            pools,
+            eligible,
+            start_reads,
+            open_end: OpenEnd::of(unbooked.ledgers.iter()),
+            unbooked,
+        }
+    }
+
+    /// The tasks placed.
+    pub(crate) fn tasks(&self) -> &'a [Task] {
+        self.tasks
+    }
+}
+
 /// The candidate with the lowest key for the activity it would start next (`cursor[task]`):
 /// as [`RuleEngine::best_of`] decides for one rule that scores a task by that key -- a score
 /// beats the best so far only by more than the engine's relative tolerance, so a tie goes to
 /// the candidate listed first.
-fn lowest_key(keys: &[Vec<f64>], candidates: &[usize], cursor: &[usize]) -> usize {
+fn lowest_key(
+    keys: &[Vec<f64>],
+    mut candidates: impl Iterator<Item = usize>,
+    cursor: &[usize],
+) -> usize {
     let key = |i: usize| {
         keys.get(i)
             .and_then(|task| task.get(cursor[i]))
             .copied()
             .unwrap_or(f64::INFINITY)
     };
-    let mut best = candidates[0];
+    let mut best = candidates.next().expect("the conflict set is non-empty");
     let mut best_key = key(best);
-    for &i in &candidates[1..] {
+    for i in candidates {
         let k = key(i);
         if comes_before(k, best_key, DEFAULT_EPSILON) {
             best = i;
@@ -1643,7 +1933,7 @@ fn decision_context(
     fields: ContextFields,
     tasks: &[Task],
     eligible: &[Vec<ResourceSet>],
-    timelines: &HashMap<String, ResourceTimeline>,
+    timelines: &Timelines,
     fixed: &HashMap<&str, Vec<&Assignment>>,
     cursor: &[usize],
     ready: &[i64],
@@ -1738,17 +2028,20 @@ fn decision_context(
 
     if fields.contains(ContextFields::UTILIZATION) {
         let span = timelines
-            .values()
+            .ledgers
+            .iter()
             .filter_map(ResourceTimeline::latest_end)
             .max()
             .map_or(0, |end| end - start_time_ms);
-        for (id, tl) in timelines {
+        for tl in &timelines.ledgers {
             let load = if span > 0 {
                 (tl.booked_ms() as f64 / (f64::from(tl.capacity()) * span as f64)).min(1.0)
             } else {
                 0.0
             };
-            context.resource_utilization.insert(id.clone(), load);
+            context
+                .resource_utilization
+                .insert(tl.resource_id.clone(), load);
         }
     }
     context
@@ -1772,8 +2065,13 @@ impl<'a> Among<'a> {
     /// The resources the `k`-th requirement accepts, in the order declared
     /// ([`ResourceRequirement::eligible`](crate::models::ResourceRequirement::eligible)).
     fn accepted(&self, k: usize) -> impl Iterator<Item = &'a Resource> {
+        self.placed(k).map(|(_, r)| r)
+    }
+
+    /// [`accepted`](Self::accepted), each with its position.
+    fn placed(&self, k: usize) -> impl Iterator<Item = (usize, &'a Resource)> {
         let resources = self.resources;
-        self.pools[k].iter().map(move |&at| &resources[at])
+        self.pools[k].iter().map(move |&at| (at, &resources[at]))
     }
 }
 
@@ -1783,7 +2081,7 @@ impl<'a> Among<'a> {
 fn pools_of(
     activity: &Activity,
     resources: &[Resource],
-    position: &HashMap<&str, usize>,
+    position: &FastMap<&str, usize>,
 ) -> Vec<Vec<usize>> {
     activity
         .resource_requirements
@@ -1826,7 +2124,7 @@ impl ResourceSet {
     }
 
     /// The set with the companions of its resources.
-    fn with_companions(&self, resources: &[Resource], position: &HashMap<&str, usize>) -> Self {
+    fn with_companions(&self, resources: &[Resource], position: &FastMap<&str, usize>) -> Self {
         let held = resources
             .iter()
             .enumerate()
@@ -1849,6 +2147,36 @@ impl ResourceSet {
     /// Whether the two sets share a resource.
     fn meets(&self, other: &Self) -> bool {
         self.0.iter().zip(&other.0).any(|(a, b)| a & b != 0)
+    }
+}
+
+/// One [`ResourceSet`] per task, side by side: every decision looks through all of them.
+struct ResourceSets {
+    /// The words of one set.
+    words: usize,
+    bits: Vec<u64>,
+}
+
+impl ResourceSets {
+    fn empty(tasks: usize, resources: usize) -> Self {
+        let words = resources.div_ceil(64).max(1);
+        Self {
+            words,
+            bits: vec![0; tasks * words],
+        }
+    }
+
+    fn set(&mut self, i: usize, to: &ResourceSet) {
+        self.bits[i * self.words..][..to.0.len()].copy_from_slice(&to.0);
+    }
+
+    /// Calls `found` with each task whose set shares a resource with `other`.
+    fn meeting(&self, other: &ResourceSet, mut found: impl FnMut(usize)) {
+        for (i, set) in self.bits.chunks_exact(self.words).enumerate() {
+            if set.iter().zip(&other.0).any(|(a, b)| a & b != 0) {
+                found(i);
+            }
+        }
     }
 }
 
@@ -1924,15 +2252,15 @@ impl LastRun {
 
 /// A resolved activity placement: common interval plus per-resource setup.
 #[derive(Clone)]
-struct Placement {
+pub(crate) struct Placement<'r> {
     start_ms: i64,
     end_ms: i64,
-    selections: Vec<(String, i64, i32)>, // (resource_id, setup_ms, usage) — companions included
+    selections: Vec<(&'r str, i64, i32)>, // (resource_id, setup_ms, usage) — companions included
     /// The selections held only as companions of another.
-    companions: Vec<String>,
+    companions: Vec<&'r str>,
     /// The parts of a split activity, each placed; empty when it runs
     /// whole. Then the span and selections above are the parts' together.
-    parts: Vec<(Part, Placement)>,
+    parts: Vec<(Part, Placement<'r>)>,
 }
 
 /// The work of `trial`'s parts divided again so they end together: each part
@@ -1951,7 +2279,7 @@ fn balanced_works(
         let runs_on = at
             .selections
             .iter()
-            .map(|(rid, _, _)| rid.as_str())
+            .map(|&(rid, _, _)| rid)
             .filter(|rid| !at.companions.iter().any(|c| c == rid));
         let process = activity.part(*part).duration_on(runs_on).process_ms;
         if part.work_ms <= 0 || process <= 0 {
@@ -1978,10 +2306,10 @@ fn balanced_works(
 }
 
 /// The units of `resource_id` the selected requirements take together.
-fn taken_of(selections: &[(String, i64, i32)], resource_id: &str) -> i32 {
+fn taken_of(selections: &[(&str, i64, i32)], resource_id: &str) -> i32 {
     selections
         .iter()
-        .filter(|(rid, _, _)| rid == resource_id)
+        .filter(|&&(rid, _, _)| rid == resource_id)
         .map(|&(_, _, usage)| usage)
         .sum()
 }
@@ -2000,12 +2328,13 @@ fn companions_of<'a>(resource_id: &str, resources: &'a [Resource]) -> &'a [Strin
 /// when a resource can start, for the offers placed in full and for the ones
 /// whose start alone is asked ([`proposal`]).
 fn earliest_start_on(
+    at: usize,
     resource: &Resource,
     usage: i32,
     from: i64,
     span: i64,
     resumable: bool,
-    timelines: &HashMap<String, ResourceTimeline>,
+    timelines: &Timelines,
 ) -> Option<i64> {
     let fit = |timeline: &ResourceTimeline, t: i64, units: i32| {
         if resumable {
@@ -2016,7 +2345,7 @@ fn earliest_start_on(
             timeline.earliest_fit(t, span, units)
         }
     };
-    let own = timelines.get(&resource.id)?;
+    let own = timelines.ledgers.get(at)?;
     let mut t = fit(own, from, usage)?;
     if resource.companions.is_empty() {
         return Some(t);
@@ -2997,7 +3326,7 @@ mod tests {
                 ContextFields::NEXT_QUEUE,
                 &tasks,
                 &eligible,
-                &HashMap::new(),
+                &Timelines::default(),
                 &HashMap::new(),
                 &cursor,
                 &vec![0; tasks.len()],
