@@ -269,7 +269,8 @@ impl Cheap<'_> {
                         return true;
                     }
                     let resource = &resources[fit.position];
-                    let found = earliest_start_on(resource, usage, t, span, false, timelines);
+                    let found =
+                        earliest_start_on(resource, usage, t, span, activity.resumable, timelines);
                     match found {
                         Some(at) => {
                             fit.at = at;

@@ -13,6 +13,12 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 - The npm package carries `LICENSE` and `THIRD-PARTY-NOTICES`: the crates compiled into the WebAssembly module, with their
   licence texts, taken from the build being packed.
 
+### Fixed
+
+- Dispatching placed every offer of a resumable activity in full. One that holds a single resource, without companions,
+  is now asked for its start alone like other work. Schedules are the same. With 46 machines on shifts, 4,000 such
+  operations are dispatched in 0.27 s instead of 2.7 s.
+
 ## [0.42.0] - 2026-12-27
 
 ### Fixed
