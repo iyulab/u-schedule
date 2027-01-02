@@ -6,6 +6,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'src/wasm.rs'
+      - 'src/wasm/**'
   workflow_dispatch:
 
 env:

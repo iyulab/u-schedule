@@ -19,6 +19,13 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
   room for). A load lasts as long as its longest activity, so a smaller one can give short work back sooner. `DispatchSearch`
   keeps to the one given. A value out of range is refused (`ValidationErrorKind::LoadWaitOutOfRange`).
   A `Loads` written out field by field needs the new one, or `..Loads::default()`; JSON without it reads as before.
+- npm `schedule_tasks`: tasks of several operations on machines, people and tools with working hours, changeovers between categories, skills,
+  several resources held at once, loads, splitting, overlaps and minimum time lags, by a rule or, with `search`, the best order a search finds.
+  `check_tasks` checks a schedule of such a problem, whoever made it.
+- `check_changeovers`: whether each activity on a resource of capacity 1 records the setup its transition matrix asks for after the work
+  before it. **Breaking** for an exhaustive `match` on `ViolationType`, which gains `SetupTooShort`.
+- **Breaking** (npm types) — `JobShopViolation` is `ScheduleViolation`, shared by both checks, with four more codes: `missing_skill`,
+  `joined_running_load`, `mixed_load` and `setup_too_short`. `check_jobshop` itself reports what it did.
 
 ### Changed
 

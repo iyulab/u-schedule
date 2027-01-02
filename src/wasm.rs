@@ -43,6 +43,8 @@ use crate::models::{
     Violation, ViolationType,
 };
 use crate::scheduler::feasibility::{check_schedule, FeasibilityInput};
+
+mod tasks;
 use crate::validation::{ValidationError, ValidationErrorKind};
 use crate::Problem;
 use u_metaheur::ga::{GaConfig, GaRunner};
@@ -541,10 +543,13 @@ fn finding_fields(kind: &ValidationErrorKind) -> serde_json::Value {
             parameter,
             min,
             got,
-        } => json!({
-            "parameter": format!("split.{parameter}"), "activity": activity, "min": *min as f64,
-            "max": null, "got": *got as f64,
-        }),
+        } => {
+            let (parameter, got) = wire_setting(parameter, *got);
+            json!({
+                "parameter": format!("split.{parameter}"), "activity": activity,
+                "min": *min as f64, "max": null, "got": got,
+            })
+        }
         ValidationErrorKind::CyclicDependency { activity } => json!({ "activity": activity }),
         ValidationErrorKind::EmptyTask { task } => {
             json!({ "parameter": "operations", "task": task })
@@ -571,7 +576,7 @@ fn finding_fields(kind: &ValidationErrorKind) -> serde_json::Value {
             resource,
             speed,
         } => json!({
-            "parameter": "speed", "activity": activity, "resource": resource, "min": null,
+            "parameter": "resource_speeds", "activity": activity, "resource": resource, "min": null,
             "max": null, "exclusive_min": 0.0, "got": speed,
         }),
         ValidationErrorKind::UsageOutOfRange { activity, usage } => json!({
@@ -581,20 +586,23 @@ fn finding_fields(kind: &ValidationErrorKind) -> serde_json::Value {
             "parameter": "capacity", "resource": resource, "min": 1.0, "max": null,
             "got": capacity,
         }),
+        // The wait is a time, the other two are units.
         ValidationErrorKind::LoadWaitOutOfRange {
             resource,
             parameter,
             got,
             min,
             max,
-        } => json!({
-            "parameter": format!("loads.{parameter}"), "resource": resource, "min": min, "max": max,
-            "got": got,
-        }),
+        } => {
+            let (parameter, got) = wire_setting(parameter, *got);
+            json!({
+                "parameter": format!("loads.{parameter}"), "resource": resource, "min": min,
+                "max": max, "got": got,
+            })
+        }
         ValidationErrorKind::TardinessWeightOutOfRange { weight } => json!({
             "parameter": "ga_config.tardiness_weight", "min": 0.0, "max": 1.0, "got": weight,
         }),
-        // The wire input carries no calendars today; mapped so a future one reports it.
         ValidationErrorKind::ReversedCalendarPeriod {
             resource,
             period,
@@ -615,6 +623,15 @@ fn finding_fields(kind: &ValidationErrorKind) -> serde_json::Value {
             "parameter": format!("calendar.{}", period.name()), "activity": activity,
             "index": index, "start": ms_to_sec(*start_ms), "end": ms_to_sec(*end_ms),
         }),
+    }
+}
+
+/// A setting of the model as the wire spells it: a time (`max_wait_ms`) is
+/// there in seconds and without the unit in its name.
+fn wire_setting(parameter: &str, got: i64) -> (&str, f64) {
+    match parameter.strip_suffix("_ms") {
+        Some(time) => (time, ms_to_sec(got)),
+        None => (parameter, got as f64),
     }
 }
 
@@ -1210,7 +1227,7 @@ struct RefusalCode {
 struct ViolationCode {
     code: String,
     fields: Vec<String>,
-    #[tsify(type = "\"check_jobshop\"[]")]
+    #[tsify(type = "(\"check_jobshop\" | \"check_tasks\")[]")]
     #[cfg_attr(test, schemars(schema_with = "card_schema::checkers"))]
     checkers: Vec<String>,
 }
@@ -1226,7 +1243,7 @@ struct Codes {
 }
 
 /// The vocabularies, from the tables the refusals and violations are built
-/// from: [`Code`] and [`JobShopViolation::examples`].
+/// from: [`Code`] and [`ScheduleViolation::examples`].
 fn code_catalog() -> Codes {
     let names = |fields: &[&str]| fields.iter().map(|f| f.to_string()).collect();
     Codes {
@@ -1237,7 +1254,7 @@ fn code_catalog() -> Codes {
                 fields: names(c.fields()),
             })
             .collect(),
-        violations: JobShopViolation::examples()
+        violations: ScheduleViolation::examples()
             .iter()
             .map(|v| {
                 let value = serde_json::to_value(v).expect("a violation serializes");
@@ -1245,7 +1262,7 @@ fn code_catalog() -> Codes {
                 ViolationCode {
                     code: object["code"].as_str().expect("tagged").to_string(),
                     fields: object.keys().filter(|k| *k != "code").cloned().collect(),
-                    checkers: vec!["check_jobshop".to_string()],
+                    checkers: v.checkers(),
                 }
             })
             .collect(),
@@ -1253,7 +1270,8 @@ fn code_catalog() -> Codes {
 }
 
 /// Every refusal `code` the functions of this package throw, with the fields
-/// that can come with it, and every violation `code` `check_jobshop` reports:
+/// that can come with it, and every violation `code` `check_jobshop` and
+/// `check_tasks` report:
 /// `{ refusals: [{ code, fields }], violations: [{ code, fields, checkers }] }`.
 ///
 /// It is built from the tables the refusals and violations come from, so a
@@ -1268,7 +1286,9 @@ pub fn codes() -> Result<JsValue, JsValue> {
 /// (`atc_k`) is refused when the chosen rule does not read it -- it used to
 /// be ignored, so a caller tuning `k` under another rule saw no effect and
 /// no error.
-fn build_engine(rule: &str, config: &ScheduleConfig) -> Result<RuleEngine, WireError> {
+///
+/// `at` is where the request keeps the two settings (`"config."`, or nothing).
+fn build_engine(rule: &str, atc_k: Option<f64>, at: &str) -> Result<RuleEngine, WireError> {
     let engine = RuleEngine::new();
     let engine = match rule {
         "SPT" => engine.with_rule(rules::Spt),
@@ -1279,13 +1299,19 @@ fn build_engine(rule: &str, config: &ScheduleConfig) -> Result<RuleEngine, WireE
         "WSPT" => engine.with_rule(rules::Wspt),
         "MST" => engine.with_rule(rules::Mst),
         "S/RO" | "SRO" => engine.with_rule(rules::Sro),
-        "ATC" => engine.with_rule(atc_rule(config.atc_k)?),
+        "ATC" => engine.with_rule(atc_rule(atc_k, at)?),
         "LWKR" => engine.with_rule(rules::Lwkr),
         "MWKR" => engine.with_rule(rules::Mwkr),
         "PRIORITY" => engine.with_rule(rules::Priority),
-        other => return Err(WireError::unknown_option("config.rule", other, &RULES)),
+        other => {
+            return Err(WireError::unknown_option(
+                &format!("{at}rule"),
+                other,
+                &RULES,
+            ))
+        }
     };
-    if config.atc_k.is_some() && !rule_reads(rule, "atc_k") {
+    if atc_k.is_some() && !rule_reads(rule, "atc_k") {
         let readers: Vec<&str> = RULES
             .into_iter()
             .filter(|r| *r != "SRO" && rule_reads(r, "atc_k"))
@@ -1293,10 +1319,10 @@ fn build_engine(rule: &str, config: &ScheduleConfig) -> Result<RuleEngine, WireE
         return Err(WireError::new(
             Code::InvalidOption,
             format!(
-                "config.atc_k is read by {} -- rule \"{rule}\" does not read it; leave it out",
+                "{at}atc_k is read by {} -- rule \"{rule}\" does not read it; leave it out",
                 readers.join(", ")
             ),
-            json!({ "parameter": "config.atc_k", "rule": rule }),
+            json!({ "parameter": format!("{at}atc_k"), "rule": rule }),
         ));
     }
     Ok(engine)
@@ -1304,12 +1330,12 @@ fn build_engine(rule: &str, config: &ScheduleConfig) -> Result<RuleEngine, WireE
 
 /// The ATC rule with the given lookahead `k`, or the rule's default when it
 /// is left out. `k` divides the slack, so it must be finite and `> 0`.
-fn atc_rule(atc_k: Option<f64>) -> Result<rules::Atc, WireError> {
+fn atc_rule(atc_k: Option<f64>, at: &str) -> Result<rules::Atc, WireError> {
     match atc_k {
         None => Ok(rules::Atc::default()),
         Some(k) if k.is_finite() && k > 0.0 => Ok(rules::Atc::with_k(k)),
         Some(k) => Err(WireError::out_of_range(
-            "config.atc_k",
+            &format!("{at}atc_k"),
             (Bound::Excluded(0.0), Bound::Unbounded),
             k,
         )),
@@ -1423,7 +1449,7 @@ pub fn run_schedule(
 /// Tests call this, so they walk the path a JS caller does.
 fn schedule_jobs(input: &ScheduleInput) -> Result<ScheduleOutput, WireError> {
     let num_machines = count("config.num_machines", input.config.num_machines, 1)?;
-    let engine = build_engine(&input.config.rule, &input.config)?;
+    let engine = build_engine(&input.config.rule, input.config.atc_k, "config.")?;
     if input.jobs.is_empty() {
         return Ok(ScheduleOutput {
             schedule: vec![],
@@ -1573,10 +1599,9 @@ pub fn search_schedule(
     to_js(&search_jobs(&input, &config).map_err(js_err)?)
 }
 
-/// The whole of `search_schedule` past the JS boundary.
-fn search_jobs(input: &ScheduleInput, search: &SearchConfig) -> Result<SearchOutput, WireError> {
-    let num_machines = count("config.num_machines", input.config.num_machines, 1)?;
-    let engine = build_engine(&input.config.rule, &input.config)?;
+/// The search's settings as its runner takes them, each refused by name when
+/// it is out of range.
+fn brkga_config(search: &SearchConfig) -> Result<u_metaheur::brkga::BrkgaConfig, WireError> {
     let mut brkga = u_metaheur::brkga::BrkgaConfig::new(1)
         .with_population_size(count("search.population_size", search.population_size, 3)?)
         .with_max_generations(count("search.max_generations", search.max_generations, 1)?)
@@ -1598,6 +1623,14 @@ fn search_jobs(input: &ScheduleInput, search: &SearchConfig) -> Result<SearchOut
             search.tardiness_weight,
         ));
     }
+    Ok(brkga)
+}
+
+/// The whole of `search_schedule` past the JS boundary.
+fn search_jobs(input: &ScheduleInput, search: &SearchConfig) -> Result<SearchOutput, WireError> {
+    let num_machines = count("config.num_machines", input.config.num_machines, 1)?;
+    let engine = build_engine(&input.config.rule, input.config.atc_k, "config.")?;
+    let brkga = brkga_config(search)?;
     if input.jobs.is_empty() {
         return Ok(SearchOutput {
             result: schedule_output(vec![], num_machines),
@@ -2429,7 +2462,7 @@ struct JobShopCheckInput {
 #[derive(Debug, Serialize, tsify::Tsify)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "code", rename_all = "snake_case")]
-enum JobShopViolation {
+enum ScheduleViolation {
     /// A job or step the problem does not have, or a step placed twice.
     UnknownActivity { entity: String, message: String },
     /// A step left out, or put on a machine it cannot run on.
@@ -2448,54 +2481,75 @@ enum JobShopViolation {
     ResourceUnavailable { entity: String, message: String },
     /// A step outside its time window.
     TimeWindowViolation { entity: String, message: String },
+    /// A resource without a skill the step needs.
+    MissingSkill { entity: String, message: String },
+    /// A step that starts on a resource while a load it is not part of runs.
+    JoinedRunningLoad { entity: String, message: String },
+    /// A load of several categories on a resource that keeps them apart.
+    MixedLoad { entity: String, message: String },
+    /// A step that records less setup than its resource's changeover takes.
+    SetupTooShort { entity: String, message: String },
     /// A reported `makespan` other than the schedule's latest end.
     MakespanMismatch { reported: f64, actual: f64 },
 }
 
-impl JobShopViolation {
+impl ScheduleViolation {
     /// One of each violation, for the published vocabulary ([`codes`]): its
     /// code and fields are read off these, so they are the structs'.
     fn examples() -> Vec<Self> {
-        let at = || (String::new(), String::new());
-        let ((e0, m0), (e1, m1), (e2, m2)) = (at(), at(), at());
-        let ((e3, m3), (e4, m4), (e5, m5)) = (at(), at(), at());
-        let ((e6, m6), (e7, m7), (e8, m8)) = (at(), at(), at());
+        let (entity, message) = (String::new, String::new);
         vec![
             Self::UnknownActivity {
-                entity: e0,
-                message: m0,
+                entity: entity(),
+                message: message(),
             },
             Self::RequirementUnfilled {
-                entity: e1,
-                message: m1,
+                entity: entity(),
+                message: message(),
             },
             Self::CapacityExceeded {
-                entity: e2,
-                message: m2,
+                entity: entity(),
+                message: message(),
             },
             Self::PrecedenceViolation {
-                entity: e3,
-                message: m3,
+                entity: entity(),
+                message: message(),
             },
             Self::DurationTooShort {
-                entity: e4,
-                message: m4,
+                entity: entity(),
+                message: message(),
             },
             Self::EarlyStart {
-                entity: e5,
-                message: m5,
+                entity: entity(),
+                message: message(),
             },
             Self::DeadlineMiss {
-                entity: e6,
-                message: m6,
+                entity: entity(),
+                message: message(),
             },
             Self::ResourceUnavailable {
-                entity: e7,
-                message: m7,
+                entity: entity(),
+                message: message(),
             },
             Self::TimeWindowViolation {
-                entity: e8,
-                message: m8,
+                entity: entity(),
+                message: message(),
+            },
+            Self::MissingSkill {
+                entity: entity(),
+                message: message(),
+            },
+            Self::JoinedRunningLoad {
+                entity: entity(),
+                message: message(),
+            },
+            Self::MixedLoad {
+                entity: entity(),
+                message: message(),
+            },
+            Self::SetupTooShort {
+                entity: entity(),
+                message: message(),
             },
             Self::MakespanMismatch {
                 reported: 0.0,
@@ -2504,18 +2558,18 @@ impl JobShopViolation {
         ]
     }
 
-    /// The wire violation for the library's own: job-shop problems have no
-    /// skills, synchronized steps, loads or custom checks, so those do not arise.
+    /// The wire violation for the library's own.
     fn of(v: Violation) -> Self {
         let (entity, message) = (v.entity_id, v.message);
         match v.violation_type {
             ViolationType::UnknownActivity => Self::UnknownActivity { entity, message },
-            ViolationType::RequirementUnfilled | ViolationType::SkillMismatch => {
-                Self::RequirementUnfilled { entity, message }
-            }
-            ViolationType::CapacityExceeded
-            | ViolationType::JoinedRunningLoad
-            | ViolationType::MixedLoad => Self::CapacityExceeded { entity, message },
+            ViolationType::RequirementUnfilled => Self::RequirementUnfilled { entity, message },
+            ViolationType::SkillMismatch => Self::MissingSkill { entity, message },
+            ViolationType::CapacityExceeded => Self::CapacityExceeded { entity, message },
+            ViolationType::JoinedRunningLoad => Self::JoinedRunningLoad { entity, message },
+            ViolationType::MixedLoad => Self::MixedLoad { entity, message },
+            ViolationType::SetupTooShort => Self::SetupTooShort { entity, message },
+            // The wire has no synchronized steps.
             ViolationType::PrecedenceViolation | ViolationType::SynchronizeViolation => {
                 Self::PrecedenceViolation { entity, message }
             }
@@ -2528,14 +2582,30 @@ impl JobShopViolation {
             ViolationType::TimeWindowViolation => Self::TimeWindowViolation { entity, message },
         }
     }
+
+    /// The functions that report it: a job shop has no skills, loads or
+    /// changeovers to break.
+    fn checkers(&self) -> Vec<String> {
+        let all = CHECKERS.iter().map(|c| c.to_string());
+        match self {
+            Self::MissingSkill { .. }
+            | Self::JoinedRunningLoad { .. }
+            | Self::MixedLoad { .. }
+            | Self::SetupTooShort { .. } => all.skip(1).collect(),
+            _ => all.collect(),
+        }
+    }
 }
+
+/// The functions that check a schedule.
+const CHECKERS: [&str; 2] = ["check_jobshop", "check_tasks"];
 
 /// Whether a schedule keeps its problem, and every way it does not.
 #[derive(Debug, Serialize, tsify::Tsify)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 struct JobShopCheckOutput {
     feasible: bool,
-    violations: Vec<JobShopViolation>,
+    violations: Vec<ScheduleViolation>,
 }
 
 /// Checks a job-shop schedule against the problem it answers -- each step of
@@ -2575,7 +2645,7 @@ fn check_jobshop_input(input: &JobShopCheckInput) -> Result<JobShopCheckOutput, 
         let step = usize::try_from(a.operation).ok();
         let Some(activity_id) = step.and_then(|step| activity_of.get(&(a.job_id.as_str(), step)))
         else {
-            violations.push(JobShopViolation::UnknownActivity {
+            violations.push(ScheduleViolation::UnknownActivity {
                 entity: a.job_id.clone(),
                 message: format!(
                     "job '{}' has no operation {} in the problem",
@@ -2603,7 +2673,7 @@ fn check_jobshop_input(input: &JobShopCheckInput) -> Result<JobShopCheckOutput, 
     violations.extend(
         check_schedule(&schedule, &feasibility)
             .into_iter()
-            .map(JobShopViolation::of),
+            .map(ScheduleViolation::of),
     );
 
     if let Some(reported) = input.solution.makespan {
@@ -2614,7 +2684,7 @@ fn check_jobshop_input(input: &JobShopCheckInput) -> Result<JobShopCheckOutput, 
             .map(|a| a.end)
             .fold(0.0_f64, f64::max);
         if sec_to_ms(reported) != sec_to_ms(latest) {
-            violations.push(JobShopViolation::MakespanMismatch {
+            violations.push(ScheduleViolation::MakespanMismatch {
                 reported,
                 actual: latest,
             });
@@ -2625,6 +2695,47 @@ fn check_jobshop_input(input: &JobShopCheckInput) -> Result<JobShopCheckOutput, 
         feasible: violations.is_empty(),
         violations,
     })
+}
+
+// ── public API: schedule_tasks, check_tasks ─────────────────────────────────
+
+/// Schedule tasks of several operations on machines, people and tools as they
+/// are: working hours, changeovers between categories, skills, several
+/// resources held at once, loads, splitting, overlaps and time lags. The
+/// dispatcher decides by `rule`; with `search` a better order is searched from
+/// there, and the answer is never worse than the rule's own.
+///
+/// # Arguments
+/// `input` -- a JS object matching `TasksInput`; times in seconds.
+///
+/// # Returns
+/// A JS object matching `TasksOutput`. An operation no time or resource was
+/// found for is listed in `unplaced`. A refusal throws an `Error` carrying
+/// `code` (see the README's *Errors*).
+#[wasm_bindgen(unchecked_return_type = "TasksOutput")]
+pub fn schedule_tasks(
+    #[wasm_bindgen(unchecked_param_type = "TasksInput")] input: JsValue,
+) -> Result<JsValue, JsValue> {
+    let input: tasks::TasksInput = from_js(input, Arg::Request("input"))?;
+    to_js(&tasks::schedule(&input).map_err(js_err)?)
+}
+
+/// Checks a schedule of a `schedule_tasks` problem -- its own answer, or one
+/// built elsewhere in its shape: every operation placed on resources that fit,
+/// within working hours and capacities, after what comes before it, for its
+/// whole time with the changeover it needs, and the reported `makespan` equal
+/// to the latest end.
+///
+/// `problem` is read as `schedule_tasks` reads it (the same refusals);
+/// `solution` is `{ schedule, waits?, makespan? }`. A schedule that breaks the
+/// problem is a result, not an error. Changeovers are checked on resources of
+/// capacity 1.
+#[wasm_bindgen(unchecked_return_type = "TasksCheckOutput")]
+pub fn check_tasks(
+    #[wasm_bindgen(unchecked_param_type = "TasksCheckInput")] input: JsValue,
+) -> Result<JsValue, JsValue> {
+    let input: tasks::TasksCheckInput = from_js(input, Arg::Request("input"))?;
+    to_js(&tasks::check(&input).map_err(js_err)?)
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────
@@ -2639,20 +2750,24 @@ mod tests {
     /// has one), and the fields listed are the ones it serializes.
     #[test]
     fn the_code_catalog_covers_every_violation() {
-        let examples = JobShopViolation::examples();
-        let mut seen = [false; 10];
+        let examples = ScheduleViolation::examples();
+        let mut seen = [false; 14];
         for v in &examples {
             let i = match v {
-                JobShopViolation::UnknownActivity { .. } => 0,
-                JobShopViolation::RequirementUnfilled { .. } => 1,
-                JobShopViolation::CapacityExceeded { .. } => 2,
-                JobShopViolation::PrecedenceViolation { .. } => 3,
-                JobShopViolation::DurationTooShort { .. } => 4,
-                JobShopViolation::EarlyStart { .. } => 5,
-                JobShopViolation::DeadlineMiss { .. } => 6,
-                JobShopViolation::ResourceUnavailable { .. } => 7,
-                JobShopViolation::TimeWindowViolation { .. } => 8,
-                JobShopViolation::MakespanMismatch { .. } => 9,
+                ScheduleViolation::UnknownActivity { .. } => 0,
+                ScheduleViolation::RequirementUnfilled { .. } => 1,
+                ScheduleViolation::CapacityExceeded { .. } => 2,
+                ScheduleViolation::PrecedenceViolation { .. } => 3,
+                ScheduleViolation::DurationTooShort { .. } => 4,
+                ScheduleViolation::EarlyStart { .. } => 5,
+                ScheduleViolation::DeadlineMiss { .. } => 6,
+                ScheduleViolation::ResourceUnavailable { .. } => 7,
+                ScheduleViolation::TimeWindowViolation { .. } => 8,
+                ScheduleViolation::MakespanMismatch { .. } => 9,
+                ScheduleViolation::MissingSkill { .. } => 10,
+                ScheduleViolation::JoinedRunningLoad { .. } => 11,
+                ScheduleViolation::MixedLoad { .. } => 12,
+                ScheduleViolation::SetupTooShort { .. } => 13,
             };
             assert!(!seen[i], "two examples of {v:?}");
             seen[i] = true;
@@ -2662,7 +2777,7 @@ mod tests {
         let catalog = code_catalog();
         // The one violation about the report rather than an entity; serde_json
         // orders an object's keys by name.
-        let tag = serde_json::to_value(JobShopViolation::MakespanMismatch {
+        let tag = serde_json::to_value(ScheduleViolation::MakespanMismatch {
             reported: 0.0,
             actual: 0.0,
         })
@@ -2680,10 +2795,17 @@ mod tests {
             .find(|v| v.code == "deadline_miss")
             .expect("listed");
         assert_eq!(late.fields, ["entity", "message"]);
-        assert!(catalog
-            .violations
-            .iter()
-            .all(|v| v.checkers == ["check_jobshop"]));
+        let by_tasks_alone = catalog.violations.iter().filter(|v| v.checkers.len() == 1);
+        let by_tasks_alone: Vec<_> = by_tasks_alone.map(|v| v.code.as_str()).collect();
+        assert_eq!(
+            by_tasks_alone,
+            [
+                "missing_skill",
+                "joined_running_load",
+                "mixed_load",
+                "setup_too_short"
+            ]
+        );
         let refusals: Vec<&str> = catalog.refusals.iter().map(|r| r.code.as_str()).collect();
         assert_eq!(refusals.len(), Code::ALL.len());
         assert!(refusals.contains(&"parameter_out_of_range"));
@@ -3149,7 +3271,7 @@ mod tests {
             num_machines: 1,
             atc_k: None,
         };
-        assert!(build_engine("UNKNOWN", &config).is_err());
+        assert!(build_engine("UNKNOWN", config.atc_k, "config.").is_err());
     }
 
     #[test]
@@ -3230,7 +3352,7 @@ mod tests {
             num_machines: 1,
             atc_k: None,
         };
-        assert!(build_engine("SRO", &config).is_ok());
+        assert!(build_engine("SRO", config.atc_k, "config.").is_ok());
     }
 
     // ── parallel machine tests ──
@@ -3248,7 +3370,7 @@ mod tests {
             atc_k: None,
         };
         let tasks: Vec<Task> = jobs.iter().map(build_task).collect();
-        let engine = build_engine(&config.rule, &config).expect("valid rule");
+        let engine = build_engine(&config.rule, config.atc_k, "config.").expect("valid rule");
         let schedule = dispatch(tasks, engine, 2).expect("dispatches");
 
         let makespan = schedule.iter().map(|j| j.end).fold(0.0_f64, f64::max);
@@ -3271,7 +3393,7 @@ mod tests {
             atc_k: None,
         };
         let tasks: Vec<Task> = jobs.iter().map(build_task).collect();
-        let engine = build_engine(&config.rule, &config).expect("valid rule");
+        let engine = build_engine(&config.rule, config.atc_k, "config.").expect("valid rule");
         let schedule = dispatch(tasks, engine, 2).expect("dispatches");
 
         let makespan = schedule.iter().map(|j| j.end).fold(0.0_f64, f64::max);
@@ -3293,7 +3415,7 @@ mod tests {
             atc_k: None,
         };
         let tasks: Vec<Task> = jobs.iter().map(build_task).collect();
-        let engine = build_engine(&config.rule, &config).expect("valid rule");
+        let engine = build_engine(&config.rule, config.atc_k, "config.").expect("valid rule");
         let schedule = dispatch(tasks, engine, 1).expect("dispatches");
 
         let makespan = schedule.iter().map(|j| j.end).fold(0.0_f64, f64::max);
@@ -3478,15 +3600,7 @@ mod tests {
         assert_eq!(negative.fields["parameter"], "processing_time");
         assert_eq!(negative.fields["activity"], "J1_1");
 
-        let rule = build_engine(
-            "FIFO",
-            &ScheduleConfig {
-                rule: "FIFO".to_string(),
-                num_machines: 1,
-                atc_k: None,
-            },
-        )
-        .expect_err("FIFO is spelled FCFS here");
+        let rule = build_engine("FIFO", None, "config.").expect_err("FIFO is spelled FCFS here");
         assert_eq!(rule.code(), "unknown_option");
         assert_eq!(rule.fields["parameter"], "config.rule");
         assert_eq!(rule.fields["got"], "FIFO");
@@ -3714,7 +3828,7 @@ mod tests {
         assert!(
             matches!(
                 out.violations[..],
-                [JobShopViolation::MakespanMismatch { reported, actual }]
+                [ScheduleViolation::MakespanMismatch { reported, actual }]
                     if reported == answer.makespan + 1.0 && actual == answer.makespan
             ),
             "{:?}",
@@ -4984,7 +5098,7 @@ mod card_schema {
     }
 
     pub(super) fn checkers(_: &mut SchemaGenerator) -> Schema {
-        array_of(string_enum(["check_jobshop"]))
+        array_of(string_enum(super::CHECKERS))
     }
 
     pub(super) fn crossover(_: &mut SchemaGenerator) -> Schema {
@@ -5024,6 +5138,16 @@ mod engine_card_tests {
             "check_jobshop",
             vec![arg("input", s.of::<JobShopCheckInput>())],
             s.of::<JobShopCheckOutput>(),
+        );
+        s.op(
+            "schedule_tasks",
+            vec![arg("input", s.of::<tasks::TasksInput>())],
+            s.of::<tasks::TasksOutput>(),
+        );
+        s.op(
+            "check_tasks",
+            vec![arg("input", s.of::<tasks::TasksCheckInput>())],
+            s.of::<tasks::TasksCheckOutput>(),
         );
         s.op("available_rules", vec![], s.of::<Vec<RuleInfo>>());
         s.op(

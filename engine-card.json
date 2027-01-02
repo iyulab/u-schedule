@@ -227,6 +227,135 @@
       }
     },
     {
+      "id": "schedule_tasks",
+      "summary": "A schedule of tasks of several operations on machines, people and tools with working hours, changeovers between task categories, skills, several resources held at once, loads that run together, splitting, overlaps and minimum time lags: dispatching by a named rule, or with search the best order a biased random-key genetic algorithm finds around it (never worse than the rule's own); names every operation no time or resource was found for.",
+      "input": {
+        "schema": "schemas/wasm.schema.json#/$defs/schedule_tasks.input",
+        "arguments": ["input"],
+        "freshness_test": "src/wasm.rs::engine_card_tests::the_schemas_are_generated_from_the_binding_types"
+      },
+      "output": {
+        "schema": "schemas/wasm.schema.json#/$defs/schedule_tasks.output",
+        "freshness_test": "src/wasm.rs::engine_card_tests::the_schemas_are_generated_from_the_binding_types"
+      },
+      "contract_test": "src/wasm.rs::engine_card_tests::every_export_is_a_card_operation_with_its_arguments",
+      "hints": {
+        "read_only": true,
+        "destructive": false,
+        "idempotent": false,
+        "open_world": false
+      },
+      "effects": {
+        "filesystem": "none",
+        "network": "none",
+        "clock": "deadline",
+        "randomness": "unseeded",
+        "note": "Without search neither is used. The search draws from search.seed when it is given and from fresh entropy when it is not, and stops at search.time_limit_ms when one is given."
+      },
+      "determinism": {
+        "kind": "nondeterministic",
+        "note": "The worst case, a search without search.seed.",
+        "cases": [
+          {
+            "when": "no search",
+            "kind": "deterministic",
+            "randomness": "none",
+            "clock": "none",
+            "test": "src/wasm/tasks.rs::tests::the_same_request_gives_the_same_answer"
+          },
+          {
+            "when": "search.seed given and no search.time_limit_ms",
+            "kind": "seeded",
+            "randomness": "seeded",
+            "clock": "none",
+            "test": "src/wasm/tasks.rs::tests::the_same_request_gives_the_same_answer"
+          },
+          {
+            "when": "search.seed given, with search.time_limit_ms",
+            "kind": "time_bounded",
+            "randomness": "seeded",
+            "clock": "deadline",
+            "note": "How many generations run before the deadline depends on machine speed; with the same seed they are the same generations."
+          }
+        ]
+      },
+      "output_provenance": {
+        "fields": [
+          "unplaced",
+          "search"
+        ],
+        "note": "What could not be scheduled, and whether the search ran its generations, stalled or hit the deadline and how much it gained over the rule alone."
+      },
+      "validation": {
+        "status": "partial",
+        "checks": [
+          {
+            "claim": "The schedule keeps the problem: resources that fit, capacities, working hours, changeovers, loads, parts, order, lags and releases.",
+            "reference_kind": "literature",
+            "reference": "the definition of each constraint, as check_tasks reads it from a finished schedule; it shares no placing code with the dispatcher",
+            "method": "150 plants drawn at random with every setting of the request, a third of them searched, each answer given to check_tasks",
+            "tolerance": "exact (no violation)",
+            "test": "src/wasm/tasks.rs::tests::answers_keep_problems_of_every_kind"
+          }
+        ],
+        "limits": [
+          "Schedule quality on this richer model has not been compared against another solver."
+        ]
+      },
+      "performance": {
+        "status": "none"
+      }
+    },
+    {
+      "id": "check_tasks",
+      "summary": "Whether a schedule keeps its schedule_tasks problem, read as schedule_tasks reads it: every operation placed on resources that fit, within capacities and working hours, after what comes before it, for its whole time with the changeover it needs, loads kept together, and the reported makespan equal to the latest end; lists every rule broken.",
+      "input": {
+        "schema": "schemas/wasm.schema.json#/$defs/check_tasks.input",
+        "arguments": ["input"],
+        "freshness_test": "src/wasm.rs::engine_card_tests::the_schemas_are_generated_from_the_binding_types"
+      },
+      "output": {
+        "schema": "schemas/wasm.schema.json#/$defs/check_tasks.output",
+        "freshness_test": "src/wasm.rs::engine_card_tests::the_schemas_are_generated_from_the_binding_types"
+      },
+      "contract_test": "src/wasm.rs::engine_card_tests::every_export_is_a_card_operation_with_its_arguments",
+      "hints": {
+        "read_only": true,
+        "destructive": false,
+        "idempotent": true,
+        "open_world": false
+      },
+      "effects": {
+        "filesystem": "none",
+        "network": "none",
+        "clock": "none",
+        "randomness": "none"
+      },
+      "determinism": {
+        "kind": "deterministic",
+        "test": "src/wasm.rs::engine_card_tests::the_crate_reads_no_clock_and_no_unseeded_randomness"
+      },
+      "validation": {
+        "status": "partial",
+        "checks": [
+          {
+            "claim": "A schedule that breaks the problem one way is told by that way's code, and one that does not is accepted.",
+            "reference_kind": "literature",
+            "reference": "the definition of each constraint",
+            "method": "small schedules written by hand, one broken in each of several ways; 150 random plants for acceptance",
+            "tolerance": "exact (violation kinds)",
+            "test": "src/wasm/tasks.rs::tests::a_broken_schedule_is_told_by_its_codes"
+          }
+        ],
+        "limits": [
+          "Changeovers are checked on resources of capacity 1 only."
+        ]
+      },
+      "performance": {
+        "status": "none"
+      }
+    },
+    {
       "id": "search_schedule",
       "summary": "A better order for the same dispatching: a biased random-key genetic algorithm gives each operation a key and the dispatcher decodes each set of keys (the job whose next operation has the lower key first), so every schedule considered is one run_schedule could build; returns the better of the best keyed schedule and config.rule's own -- never worse than run_schedule -- with its cost ((1 - w) makespan + w total tardiness), the rule's cost, the generations run and why it stopped.",
       "input": {

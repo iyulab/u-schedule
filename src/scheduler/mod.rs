@@ -24,7 +24,7 @@ mod search;
 mod simple;
 pub mod timeline;
 
-pub use feasibility::{annotate_schedule, check_schedule, FeasibilityInput};
+pub use feasibility::{annotate_schedule, check_changeovers, check_schedule, FeasibilityInput};
 pub use kpi::ScheduleKpi;
 pub use moves::{MoveResult, MoveSearch, Ranking};
 pub use search::{DispatchSearch, DispatchSearchResult, ScenarioSearchResult};

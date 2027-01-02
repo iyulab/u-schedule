@@ -142,6 +142,9 @@ pub enum ViolationType {
     /// A load holds tasks of more than one category on a resource that keeps
     /// them apart ([`Loads::same_category`](super::Loads::same_category)).
     MixedLoad,
+    /// An assignment records less setup than the changeover its resource's
+    /// [`TransitionMatrix`](super::TransitionMatrix) calls for.
+    SetupTooShort,
     /// Domain-specific violation.
     Custom(String),
 }
@@ -326,6 +329,16 @@ impl Violation {
             entity_id: resource_id.into(),
             message: message.into(),
             severity: 80,
+        }
+    }
+
+    /// Creates a too-short-changeover violation.
+    pub fn setup_too_short(activity_id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            violation_type: ViolationType::SetupTooShort,
+            entity_id: activity_id.into(),
+            message: message.into(),
+            severity: 90,
         }
     }
 

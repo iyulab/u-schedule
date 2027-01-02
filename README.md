@@ -929,10 +929,73 @@ seconds — `dispatching_cost` (the same for `config.rule` alone; `cost` is neve
 above it), `generations` and `stop_reason` (`"iteration_limit"`,
 `"no_improvement"`, `"time_limit"`, or `"completed"` for fewer than two jobs).
 
+#### `schedule_tasks(input) -> TasksOutput`
+
+Schedules tasks of several operations on machines, people and tools as they are:
+working hours, changeovers between categories, skills, several resources held at
+once, loads, splitting, overlaps and time lags — the model the sections above
+describe, in seconds. The dispatcher decides by `rule`; with `search` a better
+order is searched from there.
+
+```js
+import { schedule_tasks, check_tasks } from '@iyulab/u-schedule';
+
+const paint = (id, category) => ({
+  id, category, operations: [{ processing_time: 40, requires: [{ type: 'Painter' }] }],
+});
+const problem = {
+  tasks: [paint('A', 'red'), paint('B', 'blue'), paint('C', 'red')],
+  resources: [{
+    id: 'P1',
+    type: 'Painter',
+    calendar: { time_windows: [{ start: 0, end: 100 }, { start: 200, end: 400 }] },
+    changeover: { default_time: 30, initial_time: 5 },
+  }],
+  rule: 'FCFS',
+  search: { seed: 1 },
+};
+const plan = schedule_tasks(problem);
+console.log(plan.makespan); // 270 -- both reds in the first shift, blue in the second
+
+const { schedule, waits, makespan } = plan;
+console.log(check_tasks({ problem, solution: { schedule, waits, makespan } }).feasible); // true
+```
+
+Only the ids, `operations` and `processing_time` are required; the rest is left out
+where it does not apply.
+
+| Of a | Fields |
+|---|---|
+| request | `tasks`, `resources`, `rule` (default `"SPT"`), `atc_k` (with `ATC` only), `start_time` (nothing starts before it, default 0), `search` (the settings of [`search_schedule`](#search_scheduleinput-search---searchoutput); left out, the rule's own schedule is the answer) |
+| task | `id`, `operations` (run in the order listed), `category`, `due_date`, `release_time`, `weight`, `priority` |
+| operation | `processing_time`, `id` (default `"<task>_<n>"`, counting from 1), `setup_time`, `teardown_time`, `requires` (all held at once; none: it takes time and no resource), `resource_times` and `resource_speeds` (by resource id), `resumable`, `release_time`, `calendar`, `predecessors` (`[{ operation, min_lag? }]`, of any task), `overlap` (`{ start_after, finish_after? }`), `split` (`{ max_parts, min_part?, part_overhead? }`) |
+| requirement | `type` or `candidates` (resource ids), `quantity`, `usage`, `skills` |
+| resource | `id`, `type`, `capacity`, `skills`, `calendar` (`{ time_windows?, blocked_periods? }`, lists of `{ start, end }`), `companions`, `transport_times` (by resource id), `changeover`, `loads` (`{ same_category?, min_load?, max_load?, max_wait? }`) |
+| changeover | `times` (`[{ from, to, time }]`, by task `category`), `default_time` between categories not listed, `initial_time` and `initial_times` (by category) before the first work |
+
+The answer: `schedule` has a row for every resource an operation (or a part of it)
+holds — `{ task_id, operation_id, resource, start, end, setup, part? }` —, `waits` the
+operations that hold none, `tasks` each task's `completion` and `tardiness`, and
+`unplaced` the ids of operations no time or resource was found for; the task of one has
+no `completion`. `makespan` is when the last operation ends, `total_tardiness` the sum
+over the tasks. With a `search`, `search` carries `cost` — `(1 − w)` × `makespan` +
+`w` × `total_tardiness`, `w` the `tardiness_weight` —, `dispatching_cost` (the rule's own schedule;
+`cost` is never above it), `generations`, `stop_reason` and the `loads` it chose, by
+resource id.
+
+#### `check_tasks({ problem, solution }) -> TasksCheckOutput`
+
+Checks a schedule of a `schedule_tasks` problem, whoever made it. `problem` is the
+`schedule_tasks` input, read the same way; `solution` is `{ schedule, waits?, makespan? }`
+in the shape of its answer. A schedule that breaks the problem is a result, not an error:
+`{ feasible, violations }`, with the codes listed under
+[`check_jobshop`](#check_jobshop-problem-solution----jobshopcheckoutput). Changeovers are
+checked on resources of capacity 1, where there is one work before each.
+
 #### `codes() -> Codes`
 
 Every refusal `code` this package's functions throw, with the fields that can come
-with it, and every violation `code` `check_jobshop` reports:
+with it, and every violation `code` `check_jobshop` and `check_tasks` report:
 `{ refusals: [{ code, fields }], violations: [{ code, fields, checkers }] }`. It is
 built from the tables the refusals and violations come from; the tables under
 [Errors](#errors) and `check_jobshop` list the same codes with their meaning.
@@ -1075,7 +1138,11 @@ and a readable `message`; `makespan_mismatch` carries `reported` and `actual`.
 | `early_start` | a step that starts before its job's `release_time` |
 | `deadline_miss` | a job that ends after its `due_date` |
 | `makespan_mismatch` | a reported `makespan` other than the latest end |
-| `resource_unavailable` · `time_window_violation` | a step outside its machine's availability or its window (not produced by job-shop problems today) |
+| `resource_unavailable` · `time_window_violation` | a step outside its machine's availability or its window (`check_tasks`; a job shop has neither) |
+| `missing_skill` | a resource without a skill the operation needs (`check_tasks`) |
+| `joined_running_load` | an operation that starts on a resource while a load it is not part of runs (`check_tasks`) |
+| `mixed_load` | a load of several categories on a resource that keeps them apart (`check_tasks`) |
+| `setup_too_short` | an operation whose `setup` is less than its resource's changeover takes (`check_tasks`) |
 
 **GA config constraints:**
 
@@ -1120,22 +1187,22 @@ try {
 
 | `code` | Fields | Meaning |
 |---|---|---|
-| `duplicate_id` | `entity`, `id` (and `first`, `second` for jobs and transport times; `task` for two steps of one task with one sequence, not produced by today's inputs) | Two jobs share an `id` (at positions `first` and `second`, from 0), a `transport_times` pair is given twice (`entity` `transport_time`, `id` `"M1->M2"`), or two tasks, activities or resources do |
+| `duplicate_id` | `entity`, `id` (and `first`, `second` for jobs, transport times and changeovers; `task` for two steps of one task with one sequence, not produced by today's inputs) | Two jobs share an `id` (at positions `first` and `second`, from 0), a `transport_times` pair is given twice (`entity` `transport_time`, `id` `"M1->M2"`), a changeover of one resource is (`entity` `changeover`, `id` `"red->blue"`), or two tasks, activities or resources do |
 | `unknown_option` | `parameter`, `got`, `expected` | A `rule`, `ga_config.crossover` or `ga_config.mutation` that names none of the supported values |
-| `parameter_out_of_range` | `parameter`, `min`, `max`, `exclusive_min`, `exclusive_max`, `got` (and `index`, `id` for a job) | Times that add up to more than about 2.3e15 seconds (`parameter: "total_time"`, `min: 0`, `max` that bound — the engine counts milliseconds in 64 bits: every processing time, plus the latest release, plus a job shop's longest transport time once per operation), a `ga_config` value outside the table above, a `search` value outside its range (`search.population_size` below 3, `search.tardiness_weight` outside `[0, 1]`, …), `config.num_machines` below 1, a job-shop `num_machines` below the number of machines the operations name, a job's `processing_time` below 0 or `weight` not above 0, a job-shop `machine_times` value below 0 (`parameter` `machine_times`, `activity`, `resource`), a `transport_times` time below 0 (`parameter` `transport_times`, `resource` and `to` the pair), an operation's `overlap.start_after` outside `[0, 1]` or `overlap.finish_after` below 0 (`parameter` `overlap.start_after` / `overlap.finish_after`, `activity` the step, `J1_2`), or `config.atc_k` not above 0. A count or seed is checked as the whole number it is, so a negative one is refused like a too-small one: `config.num_machines: -1` is `{ min: 1, max: null, got: -1 }`, as `0` is. `min` / `max` are the closed (included) bounds and are always present — `null` on a side that is open or unbounded; `exclusive_min` / `exclusive_max` are the open (excluded) bounds, present only when that end is open: a `processing_time` of -1 is refused with `min: 0`, a `weight` of 0 with `min: null, exclusive_min: 0` |
+| `parameter_out_of_range` | `parameter`, `min`, `max`, `exclusive_min`, `exclusive_max`, `got` (and `index`, `id` for a job) | Times that add up to more than about 2.3e15 seconds (`parameter: "total_time"`, `min: 0`, `max` that bound — the engine counts milliseconds in 64 bits: every processing time, plus the latest release, plus a job shop's longest transport time once per operation), a `ga_config` value outside the table above, a `search` value outside its range (`search.population_size` below 3, `search.tardiness_weight` outside `[0, 1]`, …), `config.num_machines` below 1, a job-shop `num_machines` below the number of machines the operations name, a job's `processing_time` below 0 or `weight` not above 0, a job-shop `machine_times` value below 0 (`parameter` `machine_times`, `activity`, `resource`), a `transport_times` time below 0 (`parameter` `transport_times`, `resource` and `to` the pair), an operation's `overlap.start_after` outside `[0, 1]` or `overlap.finish_after` below 0 (`parameter` `overlap.start_after` / `overlap.finish_after`, `activity` the step, `J1_2`), `config.atc_k` not above 0, or a setting of a `schedule_tasks` problem outside its range (`changeover.times`, `loads.max_wait`, `split.max_parts`, `capacity`, … with the `resource` or `activity` it is on). A count or seed is checked as the whole number it is, so a negative one is refused like a too-small one: `config.num_machines: -1` is `{ min: 1, max: null, got: -1 }`, as `0` is. `min` / `max` are the closed (included) bounds and are always present — `null` on a side that is open or unbounded; `exclusive_min` / `exclusive_max` are the open (excluded) bounds, present only when that end is open: a `processing_time` of -1 is refused with `min: 0`, a `weight` of 0 with `min: null, exclusive_min: 0` |
 | `missing_machine` | `job`, `operation` | A job-shop operation with neither `machine` nor `machines` |
 | `no_machines` | — | A job-shop request whose operations name no machine at all |
-| `empty_input` | `parameter` (`"operations"`), `task` | A job with no operations |
-| `invalid_option` | `parameter` (and `rule` for `config.atc_k`, `activity` for `overlap` and `min_lag`) | GA or search settings the runner refuses only in combination (`ga_config.elite_ratio` leaving no elite in the population), `config.atc_k` given with a `rule` other than `ATC` — `rule` names the chosen one — or an `overlap` on a job's first operation, which has no previous one (`parameter` `overlap`, `activity` the step), or a `min_lag` on a job's first operation or beside an `overlap` (`parameter` `min_lag`); a single setting outside its range is `parameter_out_of_range` |
+| `empty_input` | `parameter`, `task` | A job or task with no operations (`parameter` `operations`, `task`), or a requirement with neither a `type` nor `candidates` (`parameter` the path to it) |
+| `invalid_option` | `parameter` (and `rule` for `config.atc_k`, `activity` for `overlap` and `min_lag`) | GA or search settings the runner refuses only in combination (`ga_config.elite_ratio` leaving no elite in the population), `config.atc_k` given with a `rule` other than `ATC` — `rule` names the chosen one — or an `overlap` on a job's first operation, which has no previous one (`parameter` `overlap`, `activity` the step), or a `min_lag` on a job's first operation or beside an `overlap` (`parameter` `min_lag`); a single setting outside its range is `parameter_out_of_range`. In `schedule_tasks`, a `resource_times` and a `resource_speeds` for one resource, or an operation on a resource with `loads` that is `resumable`, `split` or overlapping |
 | `value_not_finite` | `parameter`, `index` | A NaN or ±Infinity anywhere in an argument — `parameter` is the path to it (`jobs[0].processing_time`; `search.tardiness_weight` in the second argument), `index` its position in that array, or `null` |
 | `malformed_input` | `parameter` | An argument of the wrong shape or type (a missing or unknown key), a count or seed that is not a whole number (`config.num_machines: 2.5` — `parameter` is the field), or a JSON string |
-| `invalid_resource_reference` | `activity`, `resource`, `companion`, `to` | A job-shop operation's `machine_times` naming a machine that is not one of its `machines` (`activity` is the step, `J1_2`; `resource` the machine), or a `transport_times` pair whose `from` or `to` no operation runs on, or that moves a machine to itself (`resource` is `from`). Also a step naming a machine the problem does not have, or a machine whose companion is unknown or itself — not produced by today's inputs (the machines are the ones the operations name, with no companions) |
-| `invalid_predecessor` | `activity`, `predecessor` | A step that waits on a step the problem does not have (not produced by today's inputs) |
-| `cyclic_dependency` | `activity` | Steps that wait on each other in a cycle (not produced by today's inputs: a job's steps run in their listed order) |
-| `invalid_calendar_period` | `parameter`, `resource`, `activity`, `index`, `start`, `end` | A machine's (`resource`) or a step's own (`activity`) calendar period that ends before it starts (not produced by today's inputs: they carry no calendars) |
+| `invalid_resource_reference` | `activity`, `resource`, `companion`, `to` | A job-shop operation's `machine_times` naming a machine that is not one of its `machines` (`activity` is the step, `J1_2`; `resource` the machine), or a `transport_times` pair whose `from` or `to` no operation runs on, or that moves a machine to itself (`resource` is `from`). In `schedule_tasks`, an operation naming a resource the problem does not have, or a resource whose `companions` name an unknown one or itself |
+| `invalid_predecessor` | `activity`, `predecessor` | An operation whose `predecessors` name one the problem does not have |
+| `cyclic_dependency` | `activity` | Operations that wait on each other in a cycle |
+| `invalid_calendar_period` | `parameter`, `resource`, `activity`, `index`, `start`, `end` | A machine's (`resource`) or a step's own (`activity`) calendar period that ends before it starts |
 | `internal` | — | A fault in this package rather than in the request — please report it |
 
-`codes()` returns this table and the `check_jobshop` violations below as data —
+`codes()` returns this table and the violations of `check_jobshop` and `check_tasks` as data —
 `{ refusals: [{ code, fields }], violations: [{ code, fields, checkers }] }` — built
 from the same tables the refusals and violations are, so a caller that translates
 codes can compare its list with the package's.

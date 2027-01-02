@@ -146,6 +146,37 @@ ok(check.feasible === false && check.violations[0].code === 'precedence_violatio
 e = refusal(() => m.solve_jobshop({ jobs: [{ id: 'J1', operations: [{ machine: 'M1', processing_time: 1, min_lag: 1 }] }] }))
 ok(isRefusal(e, 'invalid_option') && e.parameter === 'min_lag' && e.activity === 'J1_1', `min_lag on a first operation: ${show(e)}`)
 
+// Tasks on resources as they are: a shift, changeovers, a search, and the check of the answer.
+const paint = (id, category) => ({ id, category, operations: [{ processing_time: 40, requires: [{ type: 'Painter' }] }] })
+const plant = {
+  tasks: [paint('A', 'red'), paint('B', 'blue'), paint('C', 'red')],
+  resources: [{ id: 'P1', type: 'Painter', calendar: { time_windows: [{ start: 0, end: 100 }, { start: 200, end: 400 }] },
+    changeover: { default_time: 30, initial_time: 5 } }],
+  rule: 'FCFS',
+}
+const ruled = m.schedule_tasks(plant)
+ok(plain(ruled) && ruled.schedule.length === 3 && ruled.schedule[0].setup === 5 && ruled.search === undefined &&
+  ruled.unplaced.length === 0, `schedule_tasks: the rule alone: ${JSON.stringify(ruled)}`)
+const ordered = m.schedule_tasks({ ...plant, search: { seed: 1 } })
+ok(plain(ordered) && ordered.makespan === 270 && ordered.search.cost === 270 && ordered.search.dispatching_cost >= 270 &&
+  ordered.tasks.map((t) => t.completion).join() === '45,270,85', `schedule_tasks: both reds in one shift: ${JSON.stringify(ordered)}`)
+const own = { schedule: ordered.schedule, waits: ordered.waits, makespan: ordered.makespan }
+check = m.check_tasks({ problem: plant, solution: own })
+ok(plain(check) && check.feasible === true && check.violations.length === 0, `check_tasks: its own plan: ${JSON.stringify(check)}`)
+const blue = own.schedule.find((r) => r.task_id === 'B')
+Object.assign(blue, { setup: 0, end: 240 })
+check = m.check_tasks({ problem: plant, solution: { schedule: own.schedule } })
+ok(check.feasible === false && check.violations.map((v) => v.code).join() === 'setup_too_short',
+  `check_tasks: a changeover left out: ${JSON.stringify(check)}`)
+const never = m.schedule_tasks({ ...plant, tasks: [{ id: 'X', operations: [{ processing_time: 500, requires: [{ type: 'Painter' }] }] }] })
+ok(never.unplaced.join() === 'X_1' && never.tasks[0].completion === undefined, `schedule_tasks: no shift is long enough: ${JSON.stringify(never)}`)
+e = refusal(() => m.schedule_tasks({ ...plant, resources: [{ ...plant.resources[0], changeover: { times: [{ from: 'red', to: 'blue', time: -1 }] } }] }))
+ok(isRefusal(e, 'parameter_out_of_range') && e.parameter === 'changeover.times' && e.resource === 'P1' && e.got === -1, `a negative changeover: ${show(e)}`)
+e = refusal(() => m.schedule_tasks({ ...plant, tasks: [{ id: 'X', operations: [{ processing_time: 1, requires: [{}] }] }] }))
+ok(isRefusal(e, 'empty_input') && e.parameter === 'tasks[0].operations[0].requires[0].candidates', `a requirement of nothing: ${show(e)}`)
+e = refusal(() => m.schedule_tasks({ ...plant, tasks: [{ id: 'X', operations: [{ processing_time: null }] }] }))
+ok(isRefusal(e, 'malformed_input') && e.parameter === 'tasks[0].operations[0].processing_time', `a null time: ${show(e)}`)
+
 // The catalogue lists every code seen above.
 const catalogue = m.codes()
 ok(plain(catalogue), 'codes(): plain objects')

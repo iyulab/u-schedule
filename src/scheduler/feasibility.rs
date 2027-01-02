@@ -50,9 +50,9 @@
 //! [companion](crate::models::Resource::companions) of the resource is held
 //! once by the whole load.
 //!
-//! Not checked (documented gap): `Constraint::TransitionCost` (needs
-//! sequence semantics), and so whether an assignment's recorded setup is the
-//! one the resource's transitions call for.
+//! [`check_schedule`] takes an assignment's recorded setup as given, and leaves
+//! `Constraint::TransitionCost` unchecked. Whether the setup is the one the
+//! resource's transition matrix calls for is [`check_changeovers`]'s question.
 //!
 //! # Reference
 //! Brucker (2007), "Scheduling Algorithms", Ch. 2 — constraint taxonomy.
@@ -62,7 +62,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::models::{
     transport_between, Activity, Assignment, Constraint, Loads, Part, Resource, Schedule,
-    ScheduleIndex, Task, Violation,
+    ScheduleIndex, Task, TransitionMatrixCollection, Violation,
 };
 
 /// One piece of an activity in a schedule: the activity, or one of its parts.
@@ -127,6 +127,72 @@ pub fn check_schedule(schedule: &Schedule, input: &FeasibilityInput) -> Vec<Viol
     check_precedence(&idx, input, &res_by_id, &mut v);
     check_deadlines(&idx, input, &mut v);
     check_constraints(&idx, input, &mut v);
+    v
+}
+
+/// Checks the changeovers of a schedule: on every resource of capacity 1 with a
+/// matrix in `matrices`, each assignment records at least the setup the matrix
+/// asks for between the category that ran there before and its own -- before
+/// the first, the matrix's initial one. [`check_schedule`] has the assignment
+/// last that setup and its work.
+///
+/// A resource held only as a companion of another does not change over, and an
+/// external booking leaves the resource set up as it was. On a resource of
+/// larger capacity work runs side by side and "the one before" is not a fact of
+/// the schedule, so those are not checked.
+pub fn check_changeovers(
+    schedule: &Schedule,
+    input: &FeasibilityInput,
+    matrices: &TransitionMatrixCollection,
+) -> Vec<Violation> {
+    let res_by_id: HashMap<&str, &Resource> =
+        input.resources.iter().map(|r| (r.id.as_str(), r)).collect();
+    let category_of: HashMap<&str, &str> = input
+        .tasks
+        .iter()
+        .flat_map(|t| {
+            let category = t.category.as_str();
+            t.activities.iter().map(move |a| (a.id.as_str(), category))
+        })
+        .collect();
+    let mut held: HashMap<PieceKey<'_>, Vec<&str>> = HashMap::new();
+    for a in &schedule.assignments {
+        held.entry(piece_key(a)).or_default().push(&a.resource_id);
+    }
+    let mut runs: BTreeMap<&str, Vec<(&Assignment, &str)>> = BTreeMap::new();
+    for a in &schedule.assignments {
+        let on = a.resource_id.as_str();
+        let (Some(resource), Some(&category)) =
+            (res_by_id.get(on), category_of.get(a.activity_id.as_str()))
+        else {
+            continue;
+        };
+        let changes_over = resource.capacity == 1
+            && matrices.has_matrix(on)
+            && !companions_among(&held[&piece_key(a)], &res_by_id).contains(on);
+        if changes_over {
+            runs.entry(on).or_default().push((a, category));
+        }
+    }
+    let mut v = Vec::new();
+    for (on, mut there) in runs {
+        there.sort_by_key(|(a, _)| (a.start_ms, a.end_ms));
+        let mut before = None;
+        for (a, category) in there {
+            let needed = matrices.setup_ms(on, before, category, 0);
+            if a.setup_ms < needed {
+                let from = before.map_or("its initial state".into(), |b| format!("'{b}'"));
+                v.push(Violation::setup_too_short(
+                    &a.activity_id,
+                    format!(
+                        "Activity '{}' sets up for {} ms on '{on}'; changing it over from {from} to '{category}' takes {needed} ms",
+                        a.activity_id, a.setup_ms
+                    ),
+                ));
+            }
+            before = Some(category);
+        }
+    }
     v
 }
 

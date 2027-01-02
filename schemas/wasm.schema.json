@@ -1,5 +1,80 @@
 {
   "$defs": {
+    "CalendarInput": {
+      "additionalProperties": false,
+      "description": "Working time: in one of `time_windows` (none: always) and in none of\n`blocked_periods`.",
+      "properties": {
+        "blocked_periods": {
+          "items": {
+            "$ref": "#/$defs/PeriodInput"
+          },
+          "type": "array"
+        },
+        "time_windows": {
+          "items": {
+            "$ref": "#/$defs/PeriodInput"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ChangeoverInput": {
+      "additionalProperties": false,
+      "description": "The setup of a resource by the category it ran last and the one it runs\nnext. The same category again takes none unless `times` says so.",
+      "properties": {
+        "default_time": {
+          "default": 0.0,
+          "description": "Between two categories `times` does not list (default 0).",
+          "format": "double",
+          "type": "number"
+        },
+        "initial_time": {
+          "default": 0.0,
+          "description": "Before the resource's first work (default 0).",
+          "format": "double",
+          "type": "number"
+        },
+        "initial_times": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "default": {},
+          "description": "Before its first work, by the category of it.",
+          "type": "object"
+        },
+        "times": {
+          "items": {
+            "$ref": "#/$defs/ChangeoverTime"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ChangeoverTime": {
+      "additionalProperties": false,
+      "description": "The time to change from category `from` to category `to`.",
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "time": {
+          "format": "double",
+          "type": "number"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "time"
+      ],
+      "type": "object"
+    },
     "InputJob": {
       "additionalProperties": false,
       "properties": {
@@ -102,7 +177,7 @@
         },
         "violations": {
           "items": {
-            "$ref": "#/$defs/JobShopViolation"
+            "$ref": "#/$defs/ScheduleViolation"
           },
           "type": "array"
         }
@@ -516,7 +591,533 @@
       ],
       "type": "object"
     },
-    "JobShopViolation": {
+    "LoadsInput": {
+      "additionalProperties": false,
+      "description": "How a resource's loads are put together.",
+      "properties": {
+        "max_load": {
+          "default": null,
+          "description": "Units a load is filled up to (default: the capacity).",
+          "format": "int128",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_wait": {
+          "default": null,
+          "description": "How long work waits at most for `min_load` (default: until nothing\nmore can come).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min_load": {
+          "default": 1,
+          "description": "Units a load is worth starting with (default 1).",
+          "format": "int128",
+          "type": "integer"
+        },
+        "same_category": {
+          "default": false,
+          "description": "Only tasks of one `category` share a load (default false).",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "LoadsOutput": {
+      "description": "[`LoadsInput`] as the search chose it.",
+      "properties": {
+        "max_load": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_wait": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min_load": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "same_category": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "same_category",
+        "min_load"
+      ],
+      "type": "object"
+    },
+    "MachineUtilization": {
+      "properties": {
+        "busy_time": {
+          "format": "double",
+          "type": "number"
+        },
+        "machine": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "utilization": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "machine",
+        "busy_time",
+        "utilization"
+      ],
+      "type": "object"
+    },
+    "OperationInput": {
+      "additionalProperties": false,
+      "description": "One step of a task.",
+      "properties": {
+        "calendar": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CalendarInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the operation itself may run, on top of its resources' calendars."
+        },
+        "id": {
+          "default": null,
+          "description": "Its own id, unique in the problem. Default: the task's id, `_` and its\nplace counting from 1 (`\"T1_2\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "overlap": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JobShopOverlap"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Starts before the task's previous operation ends. Not on the first."
+        },
+        "predecessors": {
+          "description": "Operations of any task that end before this one starts.",
+          "items": {
+            "$ref": "#/$defs/PredecessorInput"
+          },
+          "type": "array"
+        },
+        "processing_time": {
+          "format": "double",
+          "type": "number"
+        },
+        "release_time": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "requires": {
+          "description": "What the operation holds while it runs, all of it at once. None: it\ntakes time and no resource (a cure, a wait).",
+          "items": {
+            "$ref": "#/$defs/RequirementInput"
+          },
+          "type": "array"
+        },
+        "resource_speeds": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "default": {},
+          "description": "How fast particular resources are, by resource id: the time is divided\nby it (2 is twice as fast).",
+          "type": "object"
+        },
+        "resource_times": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "default": {},
+          "description": "The processing time on particular resources, by resource id.",
+          "type": "object"
+        },
+        "resumable": {
+          "default": false,
+          "description": "Whether the work may pause while its resources are off and go on after.\nOtherwise it fits in one stretch of working time.",
+          "type": "boolean"
+        },
+        "setup_time": {
+          "default": 0.0,
+          "description": "Preparation before the processing; a resource with a `changeover` sets\nits own in its place.",
+          "format": "double",
+          "type": "number"
+        },
+        "split": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SplitInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "May be split into parts that run apart."
+        },
+        "teardown_time": {
+          "default": 0.0,
+          "description": "Clearing after the processing, during which the resources stay held.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "processing_time"
+      ],
+      "type": "object"
+    },
+    "OutputJob": {
+      "properties": {
+        "end": {
+          "format": "double",
+          "type": "number"
+        },
+        "id": {
+          "type": "string"
+        },
+        "machine": {
+          "description": "Machine index (0-based). Always 0 for single-machine mode.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start": {
+          "format": "double",
+          "type": "number"
+        },
+        "tardiness": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "start",
+        "end",
+        "tardiness",
+        "machine"
+      ],
+      "type": "object"
+    },
+    "PeriodInput": {
+      "additionalProperties": false,
+      "description": "From `start` up to `end`.",
+      "properties": {
+        "end": {
+          "format": "double",
+          "type": "number"
+        },
+        "start": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "type": "object"
+    },
+    "PredecessorInput": {
+      "additionalProperties": false,
+      "description": "An operation that ends first, by id, and the least time after it.",
+      "properties": {
+        "min_lag": {
+          "default": 0.0,
+          "description": "The least time from its end to this one's start (>= 0, default 0).",
+          "format": "double",
+          "type": "number"
+        },
+        "operation": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation"
+      ],
+      "type": "object"
+    },
+    "RequirementInput": {
+      "additionalProperties": false,
+      "description": "Resources an operation holds: some of those named, or of a type.",
+      "properties": {
+        "candidates": {
+          "default": [],
+          "description": "The resources it may be, by id.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "quantity": {
+          "default": 1,
+          "description": "How many of them at once, each a different one (default 1).",
+          "format": "int128",
+          "type": "integer"
+        },
+        "skills": {
+          "default": [],
+          "description": "Skills each of them has, every one.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "type": {
+          "default": null,
+          "description": "Any resource of this `type`. Not read where `candidates` are named.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "default": 1,
+          "description": "How much of each one's `capacity` it takes (default 1).",
+          "format": "int128",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ResourceInput": {
+      "additionalProperties": false,
+      "description": "A machine, a person, a tool, a room.",
+      "properties": {
+        "calendar": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CalendarInput"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capacity": {
+          "default": 1,
+          "description": "Units it offers at once, at least 1 (default 1).",
+          "format": "int128",
+          "type": "integer"
+        },
+        "changeover": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChangeoverInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What changing from one task `category` to another takes."
+        },
+        "companions": {
+          "default": [],
+          "description": "Resources held with this one whenever it runs something, by id.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "loads": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LoadsInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The work here starts and ends together, and nothing joins while it\nruns (an oven, a centrifuge)."
+        },
+        "skills": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "transport_times": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "default": {},
+          "description": "Time to move a task's work from here to another resource, by its id.",
+          "type": "object"
+        },
+        "type": {
+          "default": "",
+          "description": "What a requirement of this `type` is filled by.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "RuleInfo": {
+      "additionalProperties": false,
+      "description": "One dispatching rule and the `config` settings it reads; a request giving\nany other setting with this rule is refused (`invalid_option`).",
+      "properties": {
+        "name": {
+          "description": "The rule, as a request's `config.rule` names it.",
+          "enum": [
+            "SPT",
+            "LPT",
+            "EDD",
+            "FCFS",
+            "CR",
+            "WSPT",
+            "MST",
+            "S/RO",
+            "ATC",
+            "LWKR",
+            "MWKR",
+            "PRIORITY"
+          ],
+          "type": "string"
+        },
+        "reads": {
+          "description": "The settings it reads, in [`RULE_SETTINGS`] order.",
+          "items": {
+            "enum": [
+              "num_machines",
+              "atc_k"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "reads"
+      ],
+      "type": "object"
+    },
+    "ScheduleConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "atc_k": {
+          "default": null,
+          "description": "Lookahead parameter `k` of the ATC rule (> 0; default 2). Read by\n`ATC` only: given with any other rule it is refused (`invalid_option`)\nrather than ignored.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "num_machines": {
+          "default": 1,
+          "description": "Number of identical parallel machines, at least 1 (default: 1 = single\nmachine). Read signed so a negative count is a range refusal: [`Whole`].",
+          "format": "int128",
+          "type": "integer"
+        },
+        "rule": {
+          "default": "SPT",
+          "enum": [
+            "SPT",
+            "LPT",
+            "EDD",
+            "FCFS",
+            "CR",
+            "WSPT",
+            "MST",
+            "S/RO",
+            "SRO",
+            "ATC",
+            "LWKR",
+            "MWKR",
+            "PRIORITY"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ScheduleInput": {
+      "additionalProperties": false,
+      "properties": {
+        "config": {
+          "$ref": "#/$defs/ScheduleConfig"
+        },
+        "jobs": {
+          "items": {
+            "$ref": "#/$defs/InputJob"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "jobs"
+      ],
+      "type": "object"
+    },
+    "ScheduleOutput": {
+      "properties": {
+        "machine_utilization": {
+          "description": "Busy time and utilization (busy time over makespan) of every machine,\none entry per `config.num_machines` -- one machine included.",
+          "items": {
+            "$ref": "#/$defs/MachineUtilization"
+          },
+          "type": "array"
+        },
+        "makespan": {
+          "format": "double",
+          "type": "number"
+        },
+        "schedule": {
+          "items": {
+            "$ref": "#/$defs/OutputJob"
+          },
+          "type": "array"
+        },
+        "total_tardiness": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "schedule",
+        "makespan",
+        "total_tardiness",
+        "machine_utilization"
+      ],
+      "type": "object"
+    },
+    "ScheduleViolation": {
       "description": "One way a schedule breaks its problem, by `code`. `entity` is the step\n(`\"J1_2\"` -- job and step number), job or machine it is about.",
       "oneOf": [
         {
@@ -709,6 +1310,90 @@
           "type": "object"
         },
         {
+          "description": "A resource without a skill the step needs.",
+          "properties": {
+            "code": {
+              "const": "missing_skill",
+              "type": "string"
+            },
+            "entity": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "entity",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A step that starts on a resource while a load it is not part of runs.",
+          "properties": {
+            "code": {
+              "const": "joined_running_load",
+              "type": "string"
+            },
+            "entity": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "entity",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A load of several categories on a resource that keeps them apart.",
+          "properties": {
+            "code": {
+              "const": "mixed_load",
+              "type": "string"
+            },
+            "entity": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "entity",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A step that records less setup than its resource's changeover takes.",
+          "properties": {
+            "code": {
+              "const": "setup_too_short",
+              "type": "string"
+            },
+            "entity": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "entity",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A reported `makespan` other than the schedule's latest end.",
           "properties": {
             "actual": {
@@ -732,192 +1417,6 @@
           "type": "object"
         }
       ]
-    },
-    "MachineUtilization": {
-      "properties": {
-        "busy_time": {
-          "format": "double",
-          "type": "number"
-        },
-        "machine": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "utilization": {
-          "format": "double",
-          "type": "number"
-        }
-      },
-      "required": [
-        "machine",
-        "busy_time",
-        "utilization"
-      ],
-      "type": "object"
-    },
-    "OutputJob": {
-      "properties": {
-        "end": {
-          "format": "double",
-          "type": "number"
-        },
-        "id": {
-          "type": "string"
-        },
-        "machine": {
-          "description": "Machine index (0-based). Always 0 for single-machine mode.",
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "start": {
-          "format": "double",
-          "type": "number"
-        },
-        "tardiness": {
-          "format": "double",
-          "type": "number"
-        }
-      },
-      "required": [
-        "id",
-        "start",
-        "end",
-        "tardiness",
-        "machine"
-      ],
-      "type": "object"
-    },
-    "RuleInfo": {
-      "additionalProperties": false,
-      "description": "One dispatching rule and the `config` settings it reads; a request giving\nany other setting with this rule is refused (`invalid_option`).",
-      "properties": {
-        "name": {
-          "description": "The rule, as a request's `config.rule` names it.",
-          "enum": [
-            "SPT",
-            "LPT",
-            "EDD",
-            "FCFS",
-            "CR",
-            "WSPT",
-            "MST",
-            "S/RO",
-            "ATC",
-            "LWKR",
-            "MWKR",
-            "PRIORITY"
-          ],
-          "type": "string"
-        },
-        "reads": {
-          "description": "The settings it reads, in [`RULE_SETTINGS`] order.",
-          "items": {
-            "enum": [
-              "num_machines",
-              "atc_k"
-            ],
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "name",
-        "reads"
-      ],
-      "type": "object"
-    },
-    "ScheduleConfig": {
-      "additionalProperties": false,
-      "properties": {
-        "atc_k": {
-          "default": null,
-          "description": "Lookahead parameter `k` of the ATC rule (> 0; default 2). Read by\n`ATC` only: given with any other rule it is refused (`invalid_option`)\nrather than ignored.",
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "num_machines": {
-          "default": 1,
-          "description": "Number of identical parallel machines, at least 1 (default: 1 = single\nmachine). Read signed so a negative count is a range refusal: [`Whole`].",
-          "format": "int128",
-          "type": "integer"
-        },
-        "rule": {
-          "default": "SPT",
-          "enum": [
-            "SPT",
-            "LPT",
-            "EDD",
-            "FCFS",
-            "CR",
-            "WSPT",
-            "MST",
-            "S/RO",
-            "SRO",
-            "ATC",
-            "LWKR",
-            "MWKR",
-            "PRIORITY"
-          ],
-          "type": "string"
-        }
-      },
-      "type": "object"
-    },
-    "ScheduleInput": {
-      "additionalProperties": false,
-      "properties": {
-        "config": {
-          "$ref": "#/$defs/ScheduleConfig"
-        },
-        "jobs": {
-          "items": {
-            "$ref": "#/$defs/InputJob"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "jobs"
-      ],
-      "type": "object"
-    },
-    "ScheduleOutput": {
-      "properties": {
-        "machine_utilization": {
-          "description": "Busy time and utilization (busy time over makespan) of every machine,\none entry per `config.num_machines` -- one machine included.",
-          "items": {
-            "$ref": "#/$defs/MachineUtilization"
-          },
-          "type": "array"
-        },
-        "makespan": {
-          "format": "double",
-          "type": "number"
-        },
-        "schedule": {
-          "items": {
-            "$ref": "#/$defs/OutputJob"
-          },
-          "type": "array"
-        },
-        "total_tardiness": {
-          "format": "double",
-          "type": "number"
-        }
-      },
-      "required": [
-        "schedule",
-        "makespan",
-        "total_tardiness",
-        "machine_utilization"
-      ],
-      "type": "object"
     },
     "SearchConfig": {
       "additionalProperties": false,
@@ -1034,6 +1533,452 @@
       ],
       "type": "object"
     },
+    "SplitInput": {
+      "additionalProperties": false,
+      "description": "How an operation may be split.",
+      "properties": {
+        "max_parts": {
+          "description": "The most parts, at least 1.",
+          "format": "int128",
+          "type": "integer"
+        },
+        "min_part": {
+          "default": 0.0,
+          "description": "The least processing a part does when there are several (default 0).",
+          "format": "double",
+          "type": "number"
+        },
+        "part_overhead": {
+          "default": 0.0,
+          "description": "The extra time of each part after the first (default 0).",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "max_parts"
+      ],
+      "type": "object"
+    },
+    "TaskAssignment": {
+      "additionalProperties": false,
+      "description": "One resource held by one operation (or one part of it).",
+      "properties": {
+        "end": {
+          "format": "double",
+          "type": "number"
+        },
+        "operation_id": {
+          "type": "string"
+        },
+        "part": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskPart"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which part this is of an operation that was split."
+        },
+        "resource": {
+          "type": "string"
+        },
+        "setup": {
+          "default": 0.0,
+          "description": "The preparation at the beginning of `[start, end)`.",
+          "format": "double",
+          "type": "number"
+        },
+        "start": {
+          "format": "double",
+          "type": "number"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "operation_id",
+        "resource",
+        "start",
+        "end"
+      ],
+      "type": "object"
+    },
+    "TaskInput": {
+      "additionalProperties": false,
+      "description": "A piece of work: its operations run in the order listed, each after the one\nbefore it ends unless it `overlap`s it.",
+      "properties": {
+        "category": {
+          "default": "",
+          "description": "What changeovers and loads tell tasks apart by (a product, a colour, a\nrecipe).",
+          "type": "string"
+        },
+        "due_date": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "operations": {
+          "items": {
+            "$ref": "#/$defs/OperationInput"
+          },
+          "type": "array"
+        },
+        "priority": {
+          "default": 0,
+          "description": "Read by the `PRIORITY` rule only (higher goes first, default 0).",
+          "format": "int128",
+          "type": "integer"
+        },
+        "release_time": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "weight": {
+          "default": 1.0,
+          "description": "WSPT/ATC weight (> 0, default 1).",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "operations"
+      ],
+      "type": "object"
+    },
+    "TaskPart": {
+      "additionalProperties": false,
+      "description": "A part of a split operation: which one, counting from 0, and the\nprocessing it does.",
+      "properties": {
+        "index": {
+          "format": "int128",
+          "type": "integer"
+        },
+        "processing_time": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "index",
+        "processing_time"
+      ],
+      "type": "object"
+    },
+    "TaskResult": {
+      "description": "How a task ends.",
+      "properties": {
+        "completion": {
+          "description": "When its last operation ends. Absent when one of them is `unplaced`.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "tardiness": {
+          "description": "`max(0, completion - due_date)`; 0 without a `due_date` or a\n`completion`.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "tardiness"
+      ],
+      "type": "object"
+    },
+    "TaskWait": {
+      "additionalProperties": false,
+      "description": "When an operation that holds no resource runs.",
+      "properties": {
+        "end": {
+          "format": "double",
+          "type": "number"
+        },
+        "operation_id": {
+          "type": "string"
+        },
+        "start": {
+          "format": "double",
+          "type": "number"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "operation_id",
+        "start",
+        "end"
+      ],
+      "type": "object"
+    },
+    "TasksCheckInput": {
+      "additionalProperties": false,
+      "description": "The input of `check_tasks`: the problem as given to `schedule_tasks`,\nunchanged, and the schedule to check against it.",
+      "properties": {
+        "problem": {
+          "$ref": "#/$defs/TasksInput"
+        },
+        "solution": {
+          "$ref": "#/$defs/TasksPlan"
+        }
+      },
+      "required": [
+        "problem",
+        "solution"
+      ],
+      "type": "object"
+    },
+    "TasksCheckOutput": {
+      "description": "Whether a schedule keeps its problem, and every way it does not.",
+      "properties": {
+        "feasible": {
+          "type": "boolean"
+        },
+        "violations": {
+          "items": {
+            "$ref": "#/$defs/ScheduleViolation"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "feasible",
+        "violations"
+      ],
+      "type": "object"
+    },
+    "TasksInput": {
+      "additionalProperties": false,
+      "description": "A scheduling problem and how to schedule it. Times are in seconds from a\nmoment the caller chooses.",
+      "properties": {
+        "atc_k": {
+          "default": null,
+          "description": "Lookahead parameter `k` of the `ATC` rule (> 0, default 2); refused\nwith any other rule.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "resources": {
+          "items": {
+            "$ref": "#/$defs/ResourceInput"
+          },
+          "type": "array"
+        },
+        "rule": {
+          "default": "SPT",
+          "description": "The dispatching rule that decides what goes first (default `\"SPT\"`).",
+          "enum": [
+            "SPT",
+            "LPT",
+            "EDD",
+            "FCFS",
+            "CR",
+            "WSPT",
+            "MST",
+            "S/RO",
+            "SRO",
+            "ATC",
+            "LWKR",
+            "MWKR",
+            "PRIORITY"
+          ],
+          "type": "string"
+        },
+        "search": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SearchConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Searches for a better schedule than the rule's own. Left out: the\nrule's schedule is the answer."
+        },
+        "start_time": {
+          "default": 0.0,
+          "description": "When the schedule begins: nothing starts before it (default 0).",
+          "format": "double",
+          "type": "number"
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/TaskInput"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "tasks",
+        "resources"
+      ],
+      "type": "object"
+    },
+    "TasksOutput": {
+      "properties": {
+        "makespan": {
+          "description": "When the last operation ends (`start_time` when nothing is placed).",
+          "format": "double",
+          "type": "number"
+        },
+        "schedule": {
+          "description": "Every resource held, in the order the work was decided.",
+          "items": {
+            "$ref": "#/$defs/TaskAssignment"
+          },
+          "type": "array"
+        },
+        "search": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TasksSearchOutput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Present when the request asked for a `search`."
+        },
+        "tasks": {
+          "description": "Every task, in the order of the request.",
+          "items": {
+            "$ref": "#/$defs/TaskResult"
+          },
+          "type": "array"
+        },
+        "total_tardiness": {
+          "description": "The sum of `tasks[].tardiness`.",
+          "format": "double",
+          "type": "number"
+        },
+        "unplaced": {
+          "description": "Ids of operations no time or resource was found for: too few resources\nthat fit, or no stretch of working time long enough.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "waits": {
+          "description": "The operations that hold no resource.",
+          "items": {
+            "$ref": "#/$defs/TaskWait"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schedule",
+        "waits",
+        "tasks",
+        "unplaced",
+        "makespan",
+        "total_tardiness"
+      ],
+      "type": "object"
+    },
+    "TasksPlan": {
+      "additionalProperties": false,
+      "description": "A schedule to check: that of a `schedule_tasks` answer, or one built\nelsewhere in its shape.",
+      "properties": {
+        "makespan": {
+          "default": null,
+          "description": "The makespan the schedule claims, compared with its latest end.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "schedule": {
+          "items": {
+            "$ref": "#/$defs/TaskAssignment"
+          },
+          "type": "array"
+        },
+        "waits": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/TaskWait"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schedule"
+      ],
+      "type": "object"
+    },
+    "TasksSearchOutput": {
+      "description": "What the search did.",
+      "properties": {
+        "cost": {
+          "description": "`(1 - w)` × `makespan` + `w` × `total_tardiness`.",
+          "format": "double",
+          "type": "number"
+        },
+        "dispatching_cost": {
+          "description": "The cost of the rule's own schedule; `cost` is never above it.",
+          "format": "double",
+          "type": "number"
+        },
+        "generations": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "loads": {
+          "additionalProperties": {
+            "$ref": "#/$defs/LoadsOutput"
+          },
+          "description": "How the loads of the schedule were put together, by resource id: given\nas the resources' `loads`, the same order makes the same loads.",
+          "type": "object"
+        },
+        "stop_reason": {
+          "enum": [
+            "completed",
+            "optimal",
+            "target_reached",
+            "iteration_limit",
+            "no_improvement",
+            "time_limit",
+            "cancelled"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "cost",
+        "dispatching_cost",
+        "generations",
+        "stop_reason",
+        "loads"
+      ],
+      "type": "object"
+    },
     "available_rules.input": {
       "additionalProperties": false,
       "description": "The arguments of available_rules(), by name; the WebAssembly function takes them in that order.",
@@ -1063,6 +2008,22 @@
     "check_jobshop.output": {
       "$ref": "#/$defs/JobShopCheckOutput"
     },
+    "check_tasks.input": {
+      "additionalProperties": false,
+      "description": "The arguments of check_tasks(input), by name; the WebAssembly function takes them in that order.",
+      "properties": {
+        "input": {
+          "$ref": "#/$defs/TasksCheckInput"
+        }
+      },
+      "required": [
+        "input"
+      ],
+      "type": "object"
+    },
+    "check_tasks.output": {
+      "$ref": "#/$defs/TasksCheckOutput"
+    },
     "run_schedule.input": {
       "additionalProperties": false,
       "description": "The arguments of run_schedule(input), by name; the WebAssembly function takes them in that order.",
@@ -1078,6 +2039,22 @@
     },
     "run_schedule.output": {
       "$ref": "#/$defs/ScheduleOutput"
+    },
+    "schedule_tasks.input": {
+      "additionalProperties": false,
+      "description": "The arguments of schedule_tasks(input), by name; the WebAssembly function takes them in that order.",
+      "properties": {
+        "input": {
+          "$ref": "#/$defs/TasksInput"
+        }
+      },
+      "required": [
+        "input"
+      ],
+      "type": "object"
+    },
+    "schedule_tasks.output": {
+      "$ref": "#/$defs/TasksOutput"
     },
     "search_schedule.input": {
       "additionalProperties": false,
