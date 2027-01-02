@@ -65,6 +65,8 @@ pub(super) struct Load<'a, 'p> {
     /// The resource that runs it, by position.
     on: usize,
     rules: Loads,
+    /// The units it is filled up to.
+    most: i32,
     category: &'a str,
     start_ms: i64,
     span_ms: i64,
@@ -76,7 +78,7 @@ pub(super) struct Load<'a, 'p> {
 }
 
 impl<'a, 'p> Load<'a, 'p> {
-    /// The load `placement` opens: `None` unless the activity runs on exactly
+    /// The load `placement` opens, filled as `rules` say: `None` unless the activity runs on exactly
     /// one resource that runs loads and holds no other as a companion.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
@@ -87,8 +89,10 @@ impl<'a, 'p> Load<'a, 'p> {
         position: &'a FastMap<&'a str, usize>,
         matrices: &'a TransitionMatrixCollection,
         last_run: &'a LastRun,
+        rules: Loads,
     ) -> Option<Self> {
         let on = Self::runs_on(placement, resources, position)?;
+        let places = resources[on].capacity;
         let mut load = Self {
             resources,
             timelines,
@@ -96,7 +100,8 @@ impl<'a, 'p> Load<'a, 'p> {
             matrices,
             last_run,
             on,
-            rules: resources[on].loads?,
+            rules,
+            most: rules.max_load.map_or(places, |most| most.min(places)),
             category: &first.task.category,
             start_ms: placement.start_ms,
             span_ms: placement.end_ms - placement.start_ms,
@@ -131,7 +136,7 @@ impl<'a, 'p> Load<'a, 'p> {
     }
 
     pub(super) fn has_room(&self) -> bool {
-        self.units() < self.resources[self.on].capacity
+        self.units() < self.most
     }
 
     pub(super) fn members(&self) -> impl Iterator<Item = usize> + '_ {
@@ -184,7 +189,7 @@ impl<'a, 'p> Load<'a, 'p> {
             let mut wanted = req.quantity.max(0) as usize;
             let on_it = chosen.iter().any(|&(r, _)| r == self.on);
             if wanted > 0 && !on_it && pool.contains(&self.on) {
-                if self.units() + req.usage > self.resources[self.on].capacity {
+                if self.units() + req.usage > self.most {
                     return Joined::NoRoom;
                 }
                 chosen.push((self.on, req.usage));
@@ -623,6 +628,8 @@ mod tests {
             let capacity = 1 + rng.below(5);
             let min_load = 1 + rng.below(capacity as u64);
             let max_wait = (rng.below(2) == 0).then(|| rng.below(15) * 10);
+            let over_least = rng.below((capacity - min_load + 1) as u64);
+            let most = (rng.below(2) == 0).then(|| (min_load + over_least) as i32);
             let tasks = work
                 .iter()
                 .enumerate()
@@ -630,19 +637,57 @@ mod tests {
                     tube(&format!("T{i:02}"), release, ms).with_priority((n - i as i64) as i32)
                 })
                 .collect();
-            let machine = centrifuge(capacity as i32, min_load as i32, max_wait);
+            let machine = Resource::new("C1", "Centrifuge").with_capacity(capacity as i32);
+            let machine = machine.with_loads(Loads {
+                min_load: min_load as i32,
+                max_wait_ms: max_wait,
+                max_load: most,
+                ..Loads::default()
+            });
             let s = run(SimpleScheduler::new(), tasks, vec![machine]);
             let mut got = spans(&s, "C1");
             got.sort();
             let got: Vec<(i64, i64)> = got.into_iter().map(|(_, a, b)| (a, b)).collect();
-            let want = by_the_rule(&work, capacity as usize, min_load as usize, max_wait);
+            let capacity = most.map_or(capacity as usize, |most| most as usize);
+            let want = by_the_rule(&work, capacity, min_load as usize, max_wait);
             assert_eq!(
                 got, want,
                 "seed {seed}: {work:?} capacity {capacity} min {min_load} wait {max_wait:?}"
             );
-            waited += usize::from(want != by_the_rule(&work, capacity as usize, 1, None));
+            waited += usize::from(want != by_the_rule(&work, capacity, 1, None));
         }
         assert!(waited > 100, "waiting mattered in only {waited} of 600");
+    }
+
+    /// Work of more units than a load is filled up to still runs, alone.
+    #[test]
+    fn work_larger_than_the_most_load_runs_alone() {
+        let machine = Resource::new("C1", "Centrifuge").with_capacity(4);
+        let machine = machine.with_loads(Loads {
+            max_load: Some(2),
+            ..Loads::default()
+        });
+        let rack = Task::new("R").with_priority(1).with_activity(
+            Activity::new("R-1", "R", 0)
+                .with_process_time(600)
+                .with_requirement(ResourceRequirement::new("Centrifuge").with_usage(3)),
+        );
+        let tasks = vec![
+            rack,
+            tube("A", 0, 600),
+            tube("B", 0, 600),
+            tube("C", 0, 600),
+        ];
+        let s = run(SimpleScheduler::new(), tasks, vec![machine]);
+        let want = [
+            ("A", 600, 1_200),
+            ("B", 600, 1_200),
+            ("C", 1_200, 1_800),
+            ("R", 0, 600),
+        ];
+        let mut got = spans(&s, "C1");
+        got.sort();
+        assert_eq!(got, of(&want));
     }
 
     #[test]

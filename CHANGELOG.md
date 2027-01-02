@@ -15,6 +15,10 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
   kept back. The `Ranking` it returns can begin the next search of the same work, and the `order` is what
   `SimpleScheduler::with_decision_order` follows. An order that leaves an activity without a place is worse than a late one, and the
   result counts the scenarios in which that happens (`MoveResult::left_out`).
+- **Breaking** — `Loads::max_load`: how far a load is filled, from `min_load` to the resource's capacity (`None`, the default: all there is
+  room for). A load lasts as long as its longest activity, so a smaller one can give short work back sooner. `DispatchSearch`
+  keeps to the one given. A value out of range is refused (`ValidationErrorKind::LoadWaitOutOfRange`).
+  A `Loads` written out field by field needs the new one, or `..Loads::default()`; JSON without it reads as before.
 
 ### Changed
 

@@ -904,17 +904,24 @@ impl SimpleScheduler {
                         }
                     }
                     let start = placement.start_ms;
-                    let load = Load::open(
-                        &asking(first),
-                        &placement,
-                        resources,
-                        &timelines,
-                        position,
-                        &self.transition_matrices,
-                        &last_run,
-                    );
-                    let (members, bookings) = match (on, load) {
-                        (Some(on), Some(mut load)) => {
+                    let rules = on.and_then(|on| {
+                        let searched = self.load_waits.get(&resources[on].id).copied();
+                        searched.or(resources[on].loads)
+                    });
+                    let load = rules.and_then(|rules| {
+                        Load::open(
+                            &asking(first),
+                            &placement,
+                            resources,
+                            &timelines,
+                            position,
+                            &self.transition_matrices,
+                            &last_run,
+                            rules,
+                        )
+                    });
+                    let (members, bookings) = match (on, rules, load) {
+                        (Some(on), Some(rules), Some(mut load)) => {
                             // The others that could start with it, the one the rule picks first.
                             let at_start: Vec<(usize, i64)> = natural
                                 .iter()
@@ -934,12 +941,6 @@ impl SimpleScheduler {
                                 open.retain(|&k| at_start[k].0 != next);
                                 full |= load.join(&asking(next)) == Joined::NoRoom;
                             }
-                            let rules = self
-                                .load_waits
-                                .get(&resources[on].id)
-                                .copied()
-                                .or(resources[on].loads)
-                                .expect("a load runs on it");
                             let waited_to = |i: usize| {
                                 rules
                                     .max_wait_ms

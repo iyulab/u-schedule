@@ -196,11 +196,12 @@ pub enum ValidationErrorKind {
     },
     /// How a resource's [`loads`](crate::models::Resource::loads) wait is out
     /// of range: a minimum load below 1 or above the capacity (it could never
-    /// be reached), or a negative longest wait.
+    /// be reached), a negative longest wait, or a most load below the minimum
+    /// or above the capacity.
     LoadWaitOutOfRange {
         /// The resource.
         resource: String,
-        /// `"min_load"` or `"max_wait_ms"`.
+        /// `"min_load"`, `"max_wait_ms"` or `"max_load"`.
         parameter: &'static str,
         /// The value it declares.
         got: i64,
@@ -546,8 +547,8 @@ fn reversed_periods(
 /// 19. No activity that is resumable, split or overlapping the step before it
 ///     could run on a resource that runs loads; nor could the step an
 ///     overlapping one follows
-/// 20. Every `loads` has a `min_load` from 1 to the resource's capacity and a
-///     `max_wait_ms >= 0`
+/// 20. Every `loads` has a `min_load` from 1 to the resource's capacity, a
+///     `max_wait_ms >= 0` and a `max_load` from `min_load` to the capacity
 ///
 /// # Returns
 /// `Ok(())` if all checks pass, `Err(errors)` with all detected issues.
@@ -568,9 +569,12 @@ pub fn validate_input(tasks: &[Task], resources: &[Resource]) -> ValidationResul
         if let Some(loads) = &r.loads {
             let (least, most) = (i64::from(loads.min_load), i64::from(r.capacity));
             let wait = loads.max_wait_ms.unwrap_or(0);
+            let filled = loads.max_load.map_or(most, i64::from);
+            let from = least.clamp(1, most.max(1));
             for (parameter, got, min, max) in [
                 ("min_load", least, 1, Some(most)),
                 ("max_wait_ms", wait, 0, None),
+                ("max_load", filled, from, Some(most)),
             ] {
                 if r.capacity >= 1 && (got < min || max.is_some_and(|max| got > max)) {
                     errors.push(ValidationError::new(
@@ -1412,6 +1416,18 @@ mod tests {
         assert_eq!(refused(4, Some(0)), []);
         assert_eq!(refused(0, None), [("min_load", 0)]);
         assert_eq!(refused(5, Some(-1)), [("min_load", 5), ("max_wait_ms", -1)]);
+
+        let up_to = |max_load: i32| {
+            let oven = Resource::new("OVEN", "Oven")
+                .with_capacity(4)
+                .with_loads(Loads {
+                    min_load: 2,
+                    max_load: Some(max_load),
+                    ..Loads::default()
+                });
+            validate_input(&[], &[oven]).is_ok()
+        };
+        assert_eq!([1, 2, 4, 5].map(up_to), [false, true, true, false]);
     }
 
     #[test]

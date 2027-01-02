@@ -19,8 +19,9 @@
 //!
 //! A resource that runs [loads](crate::models::Resource::loads) of more than
 //! one unit adds two keys: how full a load is worth starting, and how long an
-//! activity waits for it at most. A longest wait the resource gives is never
-//! exceeded; its minimum load is where the search starts from.
+//! activity waits for it at most. A longest wait
+//! or a most load the resource gives is never exceeded; its minimum load is
+//! where the search starts from.
 //!
 //! # Reference
 //! Hartmann (1998), "A competitive genetic algorithm for resource-constrained
@@ -418,8 +419,9 @@ impl Filled {
             None if keys[1] >= WAIT_FOR_ALL => None,
             None => Some(share(keys[1] / WAIT_FOR_ALL)),
         };
+        let most = self.given.max_load.unwrap_or(self.capacity);
         Loads {
-            min_load: min_load.min(self.capacity),
+            min_load: min_load.min(most),
             max_wait_ms,
             ..self.given
         }
@@ -1181,12 +1183,14 @@ mod tests {
         assert!(waited >= 5, "waiting was chosen in {waited} of 10");
     }
 
-    /// A longest wait that is given may be a limit of the work: the search stays within it.
+    /// A longest wait or a most load that is given may be a limit of the work: the search stays
+    /// within it.
     #[test]
-    fn a_longest_wait_given_is_not_exceeded() {
+    fn the_limits_given_are_not_exceeded() {
         for seed in 1..=10 {
             let given = Loads {
                 max_wait_ms: Some(150),
+                max_load: Some(3),
                 ..Loads::default()
             };
             let problem = arrivals(seed, given);
@@ -1201,16 +1205,24 @@ mod tests {
                 assert!(loads["O"]
                     .max_wait_ms
                     .is_some_and(|w| (0..=150).contains(&w)));
+                assert_eq!(loads["O"].max_load, Some(3));
+                assert!((1..=3).contains(&loads["O"].min_load));
             }
         }
     }
 
     #[test]
     fn the_first_chromosomes_say_what_was_given() {
-        for (min_load, max_wait_ms) in [(1, None), (3, Some(70)), (4, Some(0)), (2, None)] {
+        for (min_load, max_wait_ms, max_load) in [
+            (1, None, None),
+            (3, Some(70), None),
+            (4, Some(0), Some(4)),
+            (2, None, Some(3)),
+        ] {
             let given = Loads {
                 min_load,
                 max_wait_ms,
+                max_load,
                 same_category: true,
             };
             let problem = arrivals(1, given);
@@ -1227,7 +1239,7 @@ mod tests {
             let keys = decoder.in_place(OWN_ORDER, 0.0);
             assert_eq!(keys.len(), decoder.key_count());
             assert_eq!(decoder.waits(&keys)["O"], given);
-            for (fill, want) in [(0.0, 1), (0.5, 2), (1.0, 4)] {
+            for (fill, want) in [(0.0, 1), (0.5, 2), (1.0, max_load.unwrap_or(4))] {
                 let filled = decoder.with_fill(keys.clone(), fill);
                 assert_eq!(decoder.waits(&filled)["O"].min_load, want);
             }

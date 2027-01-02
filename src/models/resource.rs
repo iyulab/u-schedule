@@ -73,8 +73,8 @@ pub struct Resource {
 
 /// How a resource that runs [`loads`](Resource::loads) fills them.
 ///
-/// The checker reads what a load may hold; how long a load waits to be filled
-/// is for the dispatcher, which starts one as soon as it holds
+/// The checker reads what a load may hold (the capacity and the category); how
+/// far and how long a load is filled is for the dispatcher, which starts one as soon as it holds
 /// [`min_load`](Self::min_load) units, its first activity has waited
 /// [`max_wait_ms`](Self::max_wait_ms), or nothing more can come. The defaults
 /// start with what is there. A minimum load is the rule of Neuts (1967), "A
@@ -92,6 +92,11 @@ pub struct Loads {
     /// [`min_load`](Self::min_load), from when its work is ready (ms). `None`
     /// (the default): until nothing more can come.
     pub max_wait_ms: Option<i64>,
+    /// Units a load is filled up to, from [`min_load`](Self::min_load) to the
+    /// resource's capacity. `None` (the default): all there is room for. A
+    /// load lasts as long as its longest activity, so a smaller one can give
+    /// short work back sooner. An activity of more units than this runs alone.
+    pub max_load: Option<i32>,
 }
 
 impl Default for Loads {
@@ -100,6 +105,7 @@ impl Default for Loads {
             same_category: false,
             min_load: 1,
             max_wait_ms: None,
+            max_load: None,
         }
     }
 }

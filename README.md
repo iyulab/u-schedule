@@ -203,8 +203,8 @@ schedule and the scheduler's own (Hartmann 1998; Gonçalves, Resende & Mendes 20
 
 Where a resource runs [loads](#how-much-of-a-resource-an-activity-takes) the search also chooses how full a
 load is worth starting and how long to wait for it, one pair of values a resource. It starts from the
-values the resource gives and from starting at once, half full and full. A `max_wait_ms` that is given is
-never exceeded. The result says what it chose (`loads`, by resource id): set as the resources' `loads`, the
+values the resource gives and from starting at once, half full and full. A `max_wait_ms` or a
+`max_load` that is given is never exceeded. The result says what it chose (`loads`, by resource id): set as the resources' `loads`, the
 dispatcher waits as the schedule found did.
 
 After 20 generations without a better schedule the population starts over: the best is kept and the
@@ -589,7 +589,9 @@ together: the activity the rule picks opens one, and what else could start there
 then joins in the order the rule picks it, while there is room. By default a
 machine starts with what is there. `min_load` makes it wait until that many
 places are taken, for at most `max_wait_ms` from when an activity was ready
-(without it, until nothing more can come):
+(without it, until nothing more can come). `max_load` closes a load before the
+machine is full, which gives short work back sooner than a load that also holds
+long work:
 
 ```rust
 use u_schedule::models::{Activity, Loads, Resource, ResourceRequirement, Task};
@@ -610,6 +612,7 @@ let makespan = |loads: Loads| {
 
 assert_eq!(makespan(Loads::default()), 1_200); // T1 at once, T2 after it
 assert_eq!(makespan(Loads { min_load: 2, ..Loads::default() }), 700); // both at 100
+assert_eq!(makespan(Loads { min_load: 1, max_load: Some(1), ..Loads::default() }), 1_200); // one at a time
 ```
 
 A load lasts as long as its longest activity, so a programme of fixed length is

@@ -66,6 +66,7 @@ fn problem(kind: Kind, jobs: usize, steps: usize, seed: u64) -> Problem {
                     same_category: false,
                     min_load: 1,
                     max_wait_ms: None,
+                    ..Loads::default()
                 }),
         );
     }

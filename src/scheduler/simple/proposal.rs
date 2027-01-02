@@ -302,10 +302,12 @@ mod tests {
                     r = r.with_capacity(2 + rng.below(2) as i32);
                     if rng.chance(2) {
                         let places = r.capacity as u64;
+                        let min_load = 1 + rng.below(places) as i32;
                         r = r.with_loads(crate::models::Loads {
                             same_category: rng.chance(3),
-                            min_load: 1 + rng.below(places) as i32,
+                            min_load,
                             max_wait_ms: rng.chance(2).then(|| rng.below(20) as i64 * 50),
+                            max_load: rng.chance(3).then_some(min_load),
                         });
                     }
                 }
