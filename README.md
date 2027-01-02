@@ -192,7 +192,9 @@ It holds one machine per operation and reads no calendars.
 `DispatchSearch` searches the order `SimpleScheduler` takes the tasks in, with a biased random-key
 genetic algorithm (u-metaheur's BRKGA). Each task gets a key that moves it earlier or later in a
 base order, and the search chooses the base as well: the order the scheduler's own rules decided in,
-or the slack of each activity — the deadline less a multiple of the work the task has left. It starts
+or the slack of each activity — the deadline less a multiple of the work the task has left. Where taking the
+least work first is the best order to begin from, as it is when most of the work is late whatever is done, the
+search moves tasks from that order too. It starts
 from the scheduler's own schedule and from slack orders of several multiples, and a chromosome is
 decoded by the scheduler deciding by the places so moved. Every schedule it considers is one the
 dispatcher builds, so it keeps everything the dispatcher keeps: calendars, several requirements at
@@ -292,7 +294,7 @@ holds no resource, pin it with the rest.
 ### Searching by moves
 
 `MoveSearch` searches such an order for the least total tardiness in small steps. It ranks the activities by
-slack — the deadline less a multiple of the work left — plus a number of ms for each task, and changes a few of
+slack — the deadline less a multiple of the work left, or plus one — plus a number of ms for each task, and changes a few of
 those numbers at a time. A move is placed in one scenario after another and dropped once it looks worse than
 what it would replace (Birattari et al. 2002), so most of the time goes to moves that may be kept.
 

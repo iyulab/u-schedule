@@ -5,7 +5,8 @@
 //! it in place. Two more keys choose the base: the order the scheduler's own
 //! schedule (its configured rules) decided in, or the slack of each activity
 //! — its task's deadline less a multiple, itself a key, of the work the task
-//! has left. The own order is a sequence, and moving a task within it says
+//! has left. Where taking the least work first costs less than those orders
+//! do, the multiple may be below 0 too, which says that. The own order is a sequence, and moving a task within it says
 //! little once the others have moved; the slack stays true wherever the task
 //! stands, so moves around it add up. A chromosome is decoded by
 //! [`SimpleScheduler`] deciding by the places so moved (no rule to evaluate
@@ -160,7 +161,8 @@ impl DispatchSearch {
             });
         }
         let problems = std::slice::from_ref(problem);
-        let decoder = Decoder::new(self, problems, start_time_ms, &own, tasks, &given);
+        let decoder = Decoder::new(self, problems, start_time_ms, &own, tasks, &given)
+            .with_least_work_if_better(&deadline);
         let mut config = self.config.clone();
         config.chromosome_length = decoder.key_count();
         config.restart_after = self.restart_after;
@@ -246,7 +248,8 @@ impl DispatchSearch {
             &own,
             problem.tasks(),
             &given,
-        );
+        )
+        .with_least_work_if_better(&deadline);
         let own_keys = decoder.in_place(OWN_ORDER, 0.0);
         let mut config = self.config.clone();
         config.chromosome_length = decoder.key_count();
@@ -370,11 +373,18 @@ const IN_PLACE: f64 = 0.5;
 const OWN_ORDER: f64 = 0.25;
 const SLACK_ORDER: f64 = 0.75;
 
-/// The largest multiple of the work left the slack takes off the deadline.
-const MAX_WORK_WEIGHT: f64 = 4.0;
+/// The multiples of the work left the slack takes off the deadline.
+const WORK_WEIGHTS: (f64, f64) = (0.0, 4.0);
 
-/// The multiples the first population tries with every task in its place.
+/// The same where the least work first is the best order to begin from: below 0 the task with
+/// the least work left comes first. That is so where most of the work will be late whatever is
+/// done, or what counts is the time each result takes.
+const LEAST_WORK_WEIGHTS: (f64, f64) = (-2.0, 4.0);
+
+/// The multiples the first population tries with every task in its place, and those it tries
+/// too where the least work first is the best order to begin from.
 const FIRST_WORK_WEIGHTS: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0];
+const FIRST_LEAST_WORK_WEIGHTS: [f64; 2] = [-0.5, -2.0];
 
 /// From this wait key on a load waits until nothing more can come, where the resource gives no
 /// longest wait.
@@ -440,6 +450,8 @@ struct Decoder<'a> {
     /// all of them -- near the rule in a large problem, any order in a small one. Chosen by
     /// measurement on 4 to 80 tasks.
     shift_power: f64,
+    /// The range of the multiple of the work left that the slack takes off the deadline.
+    work_weights: (f64, f64),
     /// The resources whose waiting is searched: those that run loads of more than one unit.
     filled: Vec<Filled>,
     /// How every resource that runs loads is told to fill them.
@@ -518,9 +530,48 @@ impl<'a> Decoder<'a> {
             tasks,
             own_order,
             slack,
+            work_weights: WORK_WEIGHTS,
             shift_power: (2.0 * (tasks.len().max(1) as f64).log2()).max(1.0),
             seeded: AtomicUsize::new(0),
         }
+    }
+
+    /// Opens the orders that take the least work first if one of them, every task in its place,
+    /// costs less than the other orders do. Only then: they make the others rarer.
+    fn with_least_work_if_better(mut self, deadline: &Deadline) -> Self {
+        self.work_weights = LEAST_WORK_WEIGHTS;
+        let least = |orders: &[(f64, f64)]| {
+            let mut least = f64::INFINITY;
+            for &(base, work_weight) in orders {
+                if deadline.passed() {
+                    return None;
+                }
+                least = least.min(self.decode(&self.in_place(base, work_weight)));
+            }
+            Some(least)
+        };
+        let others = [
+            (OWN_ORDER, 0.0),
+            (SLACK_ORDER, 0.0),
+            (SLACK_ORDER, 1.0),
+            (SLACK_ORDER, 2.0),
+        ];
+        let better = least(&others)
+            .zip(least(&FIRST_LEAST_WORK_WEIGHTS.map(|w| (SLACK_ORDER, w))))
+            .is_some_and(|(others, least_work)| least_work < others);
+        if !better {
+            self.work_weights = WORK_WEIGHTS;
+        }
+        self
+    }
+
+    /// The multiples the first population tries, every task in its place.
+    fn first_work_weights(&self) -> impl Iterator<Item = f64> {
+        let more: &[f64] = match self.work_weights == LEAST_WORK_WEIGHTS {
+            true => &FIRST_LEAST_WORK_WEIGHTS,
+            false => &[],
+        };
+        FIRST_WORK_WEIGHTS.iter().chain(more).copied()
     }
 
     /// One key per task, then the base order's and the work weight's, then two per resource
@@ -545,7 +596,8 @@ impl<'a> Decoder<'a> {
     /// Every task in its place in the base order `base` chooses.
     fn in_place(&self, base: f64, work_weight: f64) -> Vec<f64> {
         let mut keys = vec![IN_PLACE; self.own_order.len()];
-        keys.extend([base, work_weight / MAX_WORK_WEIGHT]);
+        let (least, most) = self.work_weights;
+        keys.extend([base, (work_weight - least) / (most - least)]);
         keys.extend(self.filled.iter().flat_map(|f| f.keys(f.given.min_load)));
         keys
     }
@@ -591,7 +643,8 @@ impl<'a> Decoder<'a> {
     fn places(&self, keys: &[f64]) -> Vec<Vec<f64>> {
         let (moves, base) = keys.split_at(self.own_order.len());
         let by_slack = base[0] >= IN_PLACE;
-        let work_weight = base[1] * MAX_WORK_WEIGHT;
+        let (least, most) = self.work_weights;
+        let work_weight = least + base[1] * (most - least);
         moves
             .iter()
             .enumerate()
@@ -624,23 +677,27 @@ impl BrkgaDecoder for Decoder<'_> {
         )
     }
 
-    /// The scheduler's own order, then the slack orders of [`FIRST_WORK_WEIGHTS`], and where
-    /// there are loads to fill both orders with each of [`FIRST_FILLS`]: the rest of the first
-    /// population is drawn.
+    /// The scheduler's own order, then the slack orders of
+    /// [`first_work_weights`](Self::first_work_weights), and where there are loads to fill each
+    /// kind of order with each of [`FIRST_FILLS`]: the rest of the first population is drawn.
     fn seed_chromosome<R: rand::Rng>(&self, _rng: &mut R) -> Option<Vec<f64>> {
-        match self.seeded.fetch_add(1, Ordering::Relaxed) {
-            0 => Some(self.in_place(OWN_ORDER, 0.0)),
-            i if i <= FIRST_WORK_WEIGHTS.len() => {
-                Some(self.in_place(SLACK_ORDER, FIRST_WORK_WEIGHTS[i - 1]))
-            }
-            i if !self.filled.is_empty() => {
-                let k = i - 1 - FIRST_WORK_WEIGHTS.len();
-                let base = [OWN_ORDER, SLACK_ORDER][k % 2];
-                let fill = FIRST_FILLS.get(k / 2)?;
-                Some(self.with_fill(self.in_place(base, 1.0), *fill))
-            }
-            _ => None,
+        let k = self.seeded.fetch_add(1, Ordering::Relaxed);
+        let Some(k) = k.checked_sub(1) else {
+            return Some(self.in_place(OWN_ORDER, 0.0));
+        };
+        if let Some(work_weight) = self.first_work_weights().nth(k) {
+            return Some(self.in_place(SLACK_ORDER, work_weight));
         }
+        if self.filled.is_empty() {
+            return None;
+        }
+        let k = k - self.first_work_weights().count();
+        let least_work = (SLACK_ORDER, LEAST_WORK_WEIGHTS.0);
+        let bases = [(OWN_ORDER, 1.0), (SLACK_ORDER, 1.0), least_work];
+        let bases = &bases[..2 + usize::from(self.work_weights == LEAST_WORK_WEIGHTS)];
+        let (base, work_weight) = bases[k % bases.len()];
+        let fill = FIRST_FILLS.get(k / bases.len())?;
+        Some(self.with_fill(self.in_place(base, work_weight), *fill))
     }
 }
 
@@ -752,6 +809,57 @@ mod tests {
             0
         );
         assert!(found.schedule.violations.is_empty());
+    }
+
+    /// Every task late from the start: the sum of the lateness is least with the least work first,
+    /// which no slack less a share of the work says.
+    #[test]
+    fn work_that_is_late_whatever_is_done_is_taken_shortest_first() {
+        let on = |i: i64| {
+            let id = format!("T{i:03}");
+            Task::new(&id).with_deadline(0).with_activity(
+                Activity::new(format!("A{i}"), &id, 0)
+                    .with_process_time(1 + i * 37 % 101)
+                    .with_requirement(ResourceRequirement::new("Machine")),
+            )
+        };
+        let machine = Resource::new("M", "Machine");
+        let problem = Problem::new((0..100).map(on).collect(), vec![machine]).expect("valid");
+        let found = DispatchSearch::new(SimpleScheduler::new(), config().with_max_generations(1))
+            .with_tardiness_weight(1.0)
+            .search(&problem, 0)
+            .expect("a valid search");
+        let mut times: Vec<i64> = (0..100).map(|i| 1 + i * 37 % 101).collect();
+        times.sort_unstable();
+        let least: i64 = (1i64..).zip(times.iter().rev()).map(|(k, t)| k * t).sum();
+        assert_eq!(found.cost, least as f64);
+    }
+
+    /// The orders that take the least work first are searched where one of them is the best to
+    /// begin from, and nothing of the search is theirs elsewhere or without time to find out.
+    #[test]
+    fn the_least_work_first_is_searched_only_where_it_wins() {
+        let search =
+            DispatchSearch::new(SimpleScheduler::new(), config()).with_tardiness_weight(1.0);
+        let opened = |deadline: fn(i64) -> i64, limit: Option<u64>| {
+            let on = |i: i64| {
+                let id = format!("T{i}");
+                let cut = Activity::new(format!("A{i}"), &id, 0).with_process_time(1 + i * 7 % 31);
+                let cut = cut.with_requirement(ResourceRequirement::new("Machine"));
+                Task::new(&id).with_deadline(deadline(i)).with_activity(cut)
+            };
+            let machine = Resource::new("M", "Machine");
+            let problem = Problem::new((0..30).map(on).collect(), vec![machine]).expect("valid");
+            let own = search.scheduler.place_all(&problem, 0);
+            let problems = std::slice::from_ref(&problem);
+            let none = BTreeMap::new();
+            let decoder = Decoder::new(&search, problems, 0, &own, problem.tasks(), &none)
+                .with_least_work_if_better(&Deadline::start(limit));
+            decoder.work_weights == LEAST_WORK_WEIGHTS
+        };
+        assert!(opened(|_| 0, None));
+        assert!(!opened(|i| 20 * (30 - i), None)); // met by the earliest deadline first
+        assert!(!opened(|_| 0, Some(0)));
     }
 
     #[test]

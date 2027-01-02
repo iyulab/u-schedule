@@ -25,7 +25,8 @@ use crate::Problem;
 /// How tasks are ranked: by slack, and how far each is moved from there.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ranking {
-    /// The multiple of the work left that is taken off the deadline.
+    /// The multiple of the work left that is taken off the deadline. Below 0 the least work left
+    /// comes first: what is best where most of the work is late whatever is done.
     pub work_weight: f64,
     /// By task, in the problem's order: later by this many ms (earlier if negative). A task
     /// without a deadline comes after all that have one, wherever it is moved.
@@ -152,14 +153,15 @@ impl MoveSearch {
         let judge = self.lay(problem, "kept_back", kept_back)?;
         let floor = Floor::new(&self.scheduler, problem, start_time_ms);
 
-        let slack = (0..9).map(|k| Ranking {
-            work_weight: f64::from(k) * 0.5,
+        let weights = (0..9).map(|k| f64::from(k) * 0.5).chain([-0.5, -2.0]);
+        let slack = weights.map(|work_weight| Ranking {
+            work_weight,
             moved_ms: vec![0.0; tasks.len()],
         });
         let (from_cost, from) = (begin.iter().cloned().chain(slack))
             .map(|r| (floor.cost(&r, &judge), r))
             .min_by_key(|(cost, _)| *cost)
-            .expect("nine rankings at least");
+            .expect("the slack rankings at least");
         let (mut best, mut tried, mut kept) = ((from_cost, from.clone()), 0, 0);
         if from_cost > Cost::default() && !floor.dated.is_empty() {
             let share = (seen.len() / self.runs).max(1);
@@ -458,6 +460,30 @@ mod tests {
         search
             .search_across(&of(0), (1..33).map(of), (900..916).map(of), 0, begin)
             .expect("a valid search")
+    }
+
+    /// With every task late from the start the least work first is best, and it is among the
+    /// rankings a search begins from.
+    #[test]
+    fn a_search_begins_from_the_least_work_first_where_all_is_late() {
+        let on = |i: i64| {
+            let id = format!("T{i}");
+            Task::new(&id).with_deadline(0).with_activity(
+                Activity::new(format!("A{i}"), &id, 0)
+                    .with_process_time(1 + i * 7 % 31)
+                    .with_requirement(ResourceRequirement::new("Machine")),
+            )
+        };
+        let machine = Resource::new("M", "Machine");
+        let problem = Problem::new((0..30).map(on).collect(), vec![machine]).expect("valid");
+        let found = search_of(0)
+            .search_across(&problem, [problem.clone()], [problem.clone()], 0, &[])
+            .expect("a valid search");
+        let mut times: Vec<i64> = (0..30).map(|i| 1 + i * 7 % 31).collect();
+        times.sort_unstable();
+        let least: i64 = (1i64..).zip(times.iter().rev()).map(|(k, t)| k * t).sum();
+        assert_eq!(found.cost, least as f64);
+        assert!(found.ranking.work_weight < 0.0);
     }
 
     #[test]
