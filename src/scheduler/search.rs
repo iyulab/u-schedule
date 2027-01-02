@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use u_metaheur::brkga::{BrkgaConfig, BrkgaDecoder, BrkgaRunner};
 use u_metaheur::{ConfigError, Deadline, StopReason};
 
-use super::simple::{Ends, Prepared};
+use super::simple::Prepared;
 use super::SimpleScheduler;
 use crate::models::{Loads, Schedule, Task};
 use crate::Problem;
@@ -332,7 +332,7 @@ fn mean_cost(
     tardiness_weight: f64,
 ) -> f64 {
     let of = |p: &Prepared| {
-        let ends = scheduler.place_prepared(p, start_time_ms, Ends::of(p.tasks()));
+        let ends = scheduler.ends(p, start_time_ms);
         weigh(ends.makespan_ms(), ends.tardiness_ms(), tardiness_weight)
     };
     problems.iter().map(of).sum::<f64>() / problems.len() as f64
@@ -418,6 +418,9 @@ impl Filled {
 
 struct Decoder<'a> {
     search: &'a DispatchSearch,
+    /// The scheduler without its rules, which the keys stand in for: an order of many
+    /// activities is not copied for each chromosome.
+    bare: SimpleScheduler,
     /// What a chromosome is judged on: its mean cost over these.
     problems: Vec<Prepared<'a>>,
     start_time_ms: i64,
@@ -509,6 +512,7 @@ impl<'a> Decoder<'a> {
             filled,
             given: loads.clone(),
             search,
+            bare: search.scheduler.clone().with_decision_keys(Vec::new()),
             problems: problems.iter().map(Prepared::new).collect(),
             start_time_ms,
             tasks,
@@ -559,7 +563,7 @@ impl<'a> Decoder<'a> {
     /// the base order by as much, earlier below [`IN_PLACE`] and later above.
     fn scheduler(&self, keys: &[f64]) -> SimpleScheduler {
         let by_task = self.places(keys);
-        let scheduler = self.search.scheduler.clone().with_decision_keys(by_task);
+        let scheduler = self.bare.clone().with_decision_keys(by_task);
         if self.filled.is_empty() {
             return scheduler;
         }

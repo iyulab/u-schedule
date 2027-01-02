@@ -218,6 +218,11 @@ pub(crate) struct WorkingTime {
 }
 
 impl WorkingTime {
+    /// The stretches joined where they meet, and one by one, each by start.
+    pub(crate) fn into_parts(self) -> [Vec<(i64, i64)>; 2] {
+        [self.pieces, self.spans]
+    }
+
     /// The last stretch work without a pause can lie within; `None` if there is none.
     pub(crate) fn last_stretch(&self) -> Option<(i64, i64)> {
         self.spans.last().copied()

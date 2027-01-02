@@ -13,6 +13,9 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 - `DispatchSearch` and `SimpleScheduler` place a schedule about twice as fast, and decide the same. Over jobs of six steps on ten machines a
   search tries 1.9 to 2.6 times as many schedules in the same time (`examples/dispatch_speed.rs`). A search looks a problem up once, not
   once per schedule, keeps only the ends its cost is made of, and asks an activity again only when it may be the next to start.
+- `DispatchSearch` places a schedule another four to eight times as fast where every activity takes one unit of one resource of capacity 1,
+  on or off a calendar, and nothing else is asked of it: no setups by sequence, transport, companions, pins, loads, overlaps or splits. It
+  then works on a few numbers for each task, and decides the same. Other problems are placed as before.
 
 ### Fixed
 

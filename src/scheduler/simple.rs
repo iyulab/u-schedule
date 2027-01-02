@@ -61,9 +61,11 @@ use crate::models::{
 use crate::Problem;
 
 mod loads;
+mod plain;
 mod proposal;
 
 use loads::{Asking, Hold, Joined, Load};
+use plain::Plain;
 use proposal::{Books, Cheap, Memo, Start};
 
 /// Safety bound for the serial-SGS fixed-point search.
@@ -363,6 +365,20 @@ impl SimpleScheduler {
         self.place_prepared(&Prepared::new(problem), start_time_ms, Schedule::new())
     }
 
+    /// When the work of a problem looked up already ends: as [`place_prepared`](Self::place_prepared)
+    /// places it, but by numbers alone where nothing else is needed ([`Plain`]).
+    pub(crate) fn ends<'p>(&'p self, prepared: &'p Prepared<'p>, start_time_ms: i64) -> Ends<'p> {
+        let tasks = prepared.tasks;
+        let plain = (prepared.plain.as_ref())
+            .filter(|_| self.fixed.is_empty() && self.transition_matrices.is_empty());
+        let ends = plain.and_then(|plain| match &self.rules {
+            Rules::Keys(keys) => plain.place(tasks, keys, start_time_ms),
+            Rules::Order(places) => plain.place(tasks, &keys_of(tasks, places), start_time_ms),
+            _ => None,
+        });
+        ends.unwrap_or_else(|| self.place_prepared(prepared, start_time_ms, Ends::of(tasks)))
+    }
+
     /// [`place_all`](Self::place_all) of a problem looked up already: what a search that places
     /// the same problem many times calls.
     pub(crate) fn place_prepared<'p, R: Record>(
@@ -381,6 +397,7 @@ impl SimpleScheduler {
             start_reads,
             unbooked,
             open_end,
+            plain: _,
         } = prepared;
         let (tasks, resources) = (*tasks, *resources);
         let start_reads = start_reads.as_deref().unwrap_or(eligible);
@@ -469,18 +486,7 @@ impl SimpleScheduler {
         };
         // An order of activity ids is one key per activity, looked up once.
         let ordered: Option<Vec<Vec<f64>>> = match &self.rules {
-            Rules::Order(places) => Some(
-                tasks
-                    .iter()
-                    .map(|task| {
-                        let place = |a: &Activity| places.get(&a.id).map(|&p| p as f64);
-                        task.activities
-                            .iter()
-                            .map(|a| place(a).unwrap_or(f64::INFINITY))
-                            .collect()
-                    })
-                    .collect(),
-            ),
+            Rules::Order(places) => Some(keys_of(tasks, places)),
             _ => None,
         };
         let keys = match &self.rules {
@@ -1835,6 +1841,8 @@ pub(crate) struct Prepared<'a> {
     /// Every resource's ledger before anything is booked.
     unbooked: Timelines,
     open_end: OpenEnd,
+    /// The problem laid out for placing by key alone, where it can be.
+    plain: Option<Plain>,
 }
 
 impl<'a> Prepared<'a> {
@@ -1877,6 +1885,7 @@ impl<'a> Prepared<'a> {
         });
         let unbooked = Timelines::of(resources);
         Self {
+            plain: Plain::of(tasks, resources, &position),
             tasks,
             resources,
             own: tasks
@@ -1892,11 +1901,15 @@ impl<'a> Prepared<'a> {
             unbooked,
         }
     }
+}
 
-    /// The tasks placed.
-    pub(crate) fn tasks(&self) -> &'a [Task] {
-        self.tasks
-    }
+/// An order of activity ids as one key per activity: its place, and last of all where it has none.
+fn keys_of(tasks: &[Task], places: &HashMap<String, usize>) -> Vec<Vec<f64>> {
+    let key = |a: &Activity| places.get(&a.id).map_or(f64::INFINITY, |&p| p as f64);
+    tasks
+        .iter()
+        .map(|task| task.activities.iter().map(key).collect())
+        .collect()
 }
 
 /// The candidate with the lowest key for the activity it would start next (`cursor[task]`):
