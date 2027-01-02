@@ -1399,7 +1399,7 @@ impl SimpleScheduler {
                 fits.extend(among.placed(k).filter_map(|(at, r)| {
                     let rid = r.id.as_str();
                     let d = activity.duration_on([rid]);
-                    let mut from = t.max(arrival(rid));
+                    let mut from = t.max(arrival(rid)).max(last_run.since(rid));
                     // What an earlier requirement of this activity already takes of the
                     // resource counts: two requirements overload a resource of capacity
                     // one, which then fills only one of them.
@@ -2322,6 +2322,14 @@ impl LastRun {
             (Some(placed), Some(pinned)) if pinned.0 < placed.0 => Some(&placed.1),
             (placed, pinned) => pinned.or(placed).map(|(_, category)| category.as_str()),
         }
+    }
+
+    /// From when on work can be placed on `resource_id`: the start of the work placed there
+    /// last, whose setup was made for what ran before it. Only the later parts of a split
+    /// activity leave idle time ahead of them.
+    fn since(&self, resource_id: &str) -> i64 {
+        let placed = self.placed.get(resource_id);
+        placed.map_or(i64::MIN, |&(start, _)| start)
     }
 
     /// When the next pin on `resource_id` after `t` starts.
@@ -3948,6 +3956,45 @@ mod tests {
         let s = SimpleScheduler::new().schedule(&valid(&[split_cut(Split::new(5))], &machines), 0);
         assert_eq!(s.makespan_ms(), 334);
         assert!(s.violations.is_empty(), "{:?}", s.violations);
+    }
+
+    /// Idle time ahead of a part is not filled on a resource that changes over: the part was
+    /// set up for what ran before it, and what came in between would change that.
+    #[test]
+    fn nothing_slips_in_ahead_of_a_part_that_is_set_up() {
+        use crate::models::{Calendar, Split, TransitionMatrix, TransitionMatrixCollection};
+        let red = Task::new("S").with_category("red").with_activity(
+            Activity::new("cut", "S", 0)
+                .with_process_time(20)
+                .with_split(Split::new(2))
+                .with_requirement(
+                    ResourceRequirement::new("M").with_candidates(vec!["M0".into(), "M1".into()]),
+                ),
+        );
+        let blue = Task::new("B").with_category("blue").with_activity(
+            Activity::new("trim", "B", 0)
+                .with_process_time(4)
+                .with_requirement(ResourceRequirement::new("M").with_candidates(vec!["M0".into()])),
+        );
+        let hours = Calendar::new("hours")
+            .with_window(0, 5)
+            .with_window(8, 1_000);
+        let resources = vec![
+            Resource::new("M0", "M").with_calendar(hours),
+            Resource::new("M1", "M"),
+        ];
+        let matrix = TransitionMatrix::new("changeover", "M0").with_default(3);
+        let problem = Problem::new(vec![red, blue], resources).expect("a valid problem");
+        let s = SimpleScheduler::new()
+            .with_transition_matrices(TransitionMatrixCollection::new().with_matrix(matrix))
+            .schedule(&problem, 0);
+        let on_m0: Vec<_> = s
+            .assignments
+            .iter()
+            .filter(|a| a.resource_id == "M0")
+            .map(|a| (a.activity_id.as_str(), a.start_ms, a.setup_ms, a.end_ms))
+            .collect();
+        assert_eq!(on_m0, [("cut", 8, 0, 14), ("trim", 14, 3, 21)]);
     }
 
     #[test]

@@ -38,6 +38,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 - `SimpleScheduler` and `DispatchSearch`: an activity whose predecessor holds no resource (or is pinned) and belongs to a task listed later was
   offered one decision late, and left unplaced where nothing else was waiting. It now competes as soon as that predecessor has run, in
   whichever order the tasks are listed.
+- On a resource with a transition matrix, work no longer slips into idle time ahead of a later part of a split activity. It was set up as
+  if it came after that part, and the part kept the setup it had before the work went in.
 
 ## [0.44.0] - 2027-01-01
 
