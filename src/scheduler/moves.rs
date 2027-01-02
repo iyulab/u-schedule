@@ -29,6 +29,9 @@ pub struct Ranking {
     pub work_weight: f64,
     /// By task, in the problem's order: later by this many ms (earlier if negative). A task
     /// without a deadline comes after all that have one, wherever it is moved.
+    ///
+    /// To begin the next search where tasks have since been finished, leave their numbers out,
+    /// so that there is again one for each task of that problem, in its order.
     pub moved_ms: Vec<f64>,
 }
 
