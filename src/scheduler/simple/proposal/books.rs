@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 
 use crate::models::Resource;
+use crate::scheduler::simple::Timelines;
 use crate::scheduler::timeline::ResourceTimeline;
 
 /// The resources that can take a requirement and how many it needs of them.
@@ -37,11 +38,35 @@ pub(super) struct Shape {
     pub(super) bookings: usize,
 }
 
+/// Where one resource stands at the end of its bookings.
+#[derive(Clone, Copy)]
+struct Stand {
+    /// One unit, round the clock.
+    plain: bool,
+    /// The end of its latest booking and the start of its last (`i64::MIN` if none).
+    end: i64,
+    start: i64,
+    bookings: usize,
+}
+
+impl Stand {
+    fn of(timeline: &ResourceTimeline) -> Self {
+        Self {
+            plain: timeline.is_plain_unit(),
+            end: timeline.latest_end().unwrap_or(i64::MIN),
+            start: timeline.latest_start().unwrap_or(i64::MIN),
+            bookings: timeline.booking_count(),
+        }
+    }
+}
+
 /// The bookings so far.
 pub(in crate::scheduler::simple) struct Books {
     /// How many bookings so far can move the start each resource gives: its own and its
     /// companions'.
     versions: Vec<u32>,
+    /// Where each resource stands, by position.
+    stands: Vec<Stand>,
     /// The positions of each resource's companions.
     companions: Vec<Vec<usize>>,
     /// The positions of the resources each one is a companion of.
@@ -57,8 +82,8 @@ pub(in crate::scheduler::simple) struct Books {
 }
 
 impl Books {
-    /// No bookings yet, among `resources`.
-    pub(in crate::scheduler::simple) fn new(resources: &[Resource]) -> Self {
+    /// The bookings `timelines` holds of `resources`.
+    pub(in crate::scheduler::simple) fn new(resources: &[Resource], timelines: &Timelines) -> Self {
         let mut companions = vec![Vec::new(); resources.len()];
         let mut holders = vec![Vec::new(); resources.len()];
         if resources.iter().any(|r| !r.companions.is_empty()) {
@@ -76,6 +101,7 @@ impl Books {
         }
         Self {
             versions: vec![0; resources.len()],
+            stands: timelines.ledgers.iter().map(Stand::of).collect(),
             companions,
             holders,
             generation: 0,
@@ -87,8 +113,13 @@ impl Books {
         }
     }
 
-    /// A booking was made on the resource at `position`.
-    pub(in crate::scheduler::simple) fn booked(&mut self, position: usize) {
+    /// A booking was made on the resource at `position`, which is `timeline` now.
+    pub(in crate::scheduler::simple) fn booked(
+        &mut self,
+        position: usize,
+        timeline: &ResourceTimeline,
+    ) {
+        self.stands[position] = Stand::of(timeline);
         self.versions[position] += 1;
         for &holder in &self.holders[position] {
             self.versions[holder] += 1;
@@ -122,12 +153,7 @@ impl Books {
     }
 
     /// Where the resources of `shape` stand now.
-    pub(super) fn read(
-        &mut self,
-        shape: usize,
-        timelines: &HashMap<String, ResourceTimeline>,
-        resources: &[Resource],
-    ) -> &Shape {
+    pub(super) fn read(&mut self, shape: usize) -> &Shape {
         let shape = &mut self.shapes[shape];
         if shape.stamp == self.generation {
             return shape;
@@ -141,19 +167,14 @@ impl Books {
             // The resource is free once it and its companions are.
             let mut end = i64::MIN;
             for held in std::iter::once(position).chain(self.companions[position].iter().copied()) {
-                match timelines.get(resources[held].id.as_str()) {
-                    Some(timeline) if timeline.is_plain_unit() => {
-                        end = end.max(timeline.latest_end().unwrap_or(i64::MIN));
-                        shape.last_start = shape
-                            .last_start
-                            .max(timeline.latest_start().unwrap_or(i64::MIN));
-                        shape.bookings += timeline.booking_count();
-                    }
-                    _ => {
-                        shape.plain = false;
-                        return shape;
-                    }
+                let stand = self.stands[held];
+                if !stand.plain {
+                    shape.plain = false;
+                    return shape;
                 }
+                end = end.max(stand.end);
+                shape.last_start = shape.last_start.max(stand.start);
+                shape.bookings += stand.bookings;
             }
             self.ends.push(end);
         }

@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use u_metaheur::brkga::{BrkgaConfig, BrkgaDecoder, BrkgaRunner};
 use u_metaheur::{ConfigError, Deadline, StopReason};
 
+use super::simple::{Ends, Prepared};
 use super::SimpleScheduler;
 use crate::models::{Loads, Schedule, Task};
 use crate::Problem;
@@ -232,8 +233,9 @@ impl DispatchSearch {
         }
         let deadline = Deadline::start(self.config.time_limit_ms);
         let own = self.scheduler.place_all(problem, start_time_ms);
+        let prepared: Vec<Prepared> = scenarios.iter().map(Prepared::new).collect();
         let mean = |scheduler: &SimpleScheduler| {
-            mean_cost(scheduler, scenarios, start_time_ms, self.tardiness_weight)
+            mean_cost(scheduler, &prepared, start_time_ms, self.tardiness_weight)
         };
         let dispatching_cost = mean(&self.scheduler);
         let given = loads_of(problem);
@@ -310,28 +312,28 @@ impl DispatchSearch {
 /// `(1 − w)` × makespan + `w` × total tardiness, both in ms from the
 /// schedule's clock.
 fn cost(schedule: &Schedule, tasks: &[Task], tardiness_weight: f64) -> f64 {
-    let makespan = schedule.makespan_ms() as f64;
     let index = schedule.index();
     let tardiness: i64 = tasks
         .iter()
         .filter_map(|t| Some(t.tardiness_ms(index.task_completion_time(&t.id)?)))
         .sum();
-    (1.0 - tardiness_weight) * makespan + tardiness_weight * tardiness as f64
+    weigh(schedule.makespan_ms(), tardiness, tardiness_weight)
+}
+
+fn weigh(makespan_ms: i64, tardiness_ms: i64, tardiness_weight: f64) -> f64 {
+    (1.0 - tardiness_weight) * makespan_ms as f64 + tardiness_weight * tardiness_ms as f64
 }
 
 /// The mean [`cost`] of `scheduler`'s schedules of `problems`.
 fn mean_cost(
     scheduler: &SimpleScheduler,
-    problems: &[Problem],
+    problems: &[Prepared],
     start_time_ms: i64,
     tardiness_weight: f64,
 ) -> f64 {
-    let of = |p: &Problem| {
-        cost(
-            &scheduler.place_all(p, start_time_ms),
-            p.tasks(),
-            tardiness_weight,
-        )
+    let of = |p: &Prepared| {
+        let ends = scheduler.place_prepared(p, start_time_ms, Ends::of(p.tasks()));
+        weigh(ends.makespan_ms(), ends.tardiness_ms(), tardiness_weight)
     };
     problems.iter().map(of).sum::<f64>() / problems.len() as f64
 }
@@ -417,7 +419,7 @@ impl Filled {
 struct Decoder<'a> {
     search: &'a DispatchSearch,
     /// What a chromosome is judged on: its mean cost over these.
-    problems: &'a [Problem],
+    problems: Vec<Prepared<'a>>,
     start_time_ms: i64,
     /// The tasks the keys are for.
     tasks: &'a [Task],
@@ -507,7 +509,7 @@ impl<'a> Decoder<'a> {
             filled,
             given: loads.clone(),
             search,
-            problems,
+            problems: problems.iter().map(Prepared::new).collect(),
             start_time_ms,
             tasks,
             own_order,
@@ -612,7 +614,7 @@ impl BrkgaDecoder for Decoder<'_> {
     fn decode(&self, keys: &[f64]) -> f64 {
         mean_cost(
             &self.scheduler(keys),
-            self.problems,
+            &self.problems,
             self.start_time_ms,
             self.search.tardiness_weight,
         )
@@ -1173,16 +1175,14 @@ mod tests {
             let found = search
                 .search_across(&problem, &scenarios, 0)
                 .expect("a valid search");
+            let prepared: Vec<Prepared> = scenarios.iter().map(Prepared::new).collect();
             let follow = |order: Vec<String>| {
                 let scheduler = SimpleScheduler::new().with_decision_order(order);
-                mean_cost(&scheduler, &scenarios, 0, 1.0)
+                mean_cost(&scheduler, &prepared, 0, 1.0)
             };
             assert_eq!(found.cost, follow(found.order.clone()));
             assert!(found.cost <= found.own_order_cost);
-            assert_eq!(
-                found.dispatching_cost,
-                mean_cost(&ruled, &scenarios, 0, 1.0)
-            );
+            assert_eq!(found.dispatching_cost, mean_cost(&ruled, &prepared, 0, 1.0));
             assert_eq!(
                 found.order.len(),
                 problem

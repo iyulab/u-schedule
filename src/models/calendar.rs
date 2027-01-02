@@ -218,6 +218,16 @@ pub(crate) struct WorkingTime {
 }
 
 impl WorkingTime {
+    /// The last stretch work without a pause can lie within; `None` if there is none.
+    pub(crate) fn last_stretch(&self) -> Option<(i64, i64)> {
+        self.spans.last().copied()
+    }
+
+    /// How many stretches there are.
+    pub(crate) fn stretches(&self) -> usize {
+        self.spans.len()
+    }
+
     /// O((W + B) log (W + B)) over the windows and blocked periods.
     pub(crate) fn new(calendar: &Calendar) -> Self {
         let sorted = |windows: &[TimeWindow]| {

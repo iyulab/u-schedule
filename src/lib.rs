@@ -65,6 +65,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod cp;
 pub mod dispatching;
+mod fast_map;
 pub mod ga;
 pub mod models;
 pub mod problem;

@@ -9,9 +9,8 @@
 //! than [`Loads::min_load`] is not booked while more work may come: its
 //! activities are held ([`Hold`]) and the decision is taken again.
 
-use std::collections::HashMap;
-
-use super::{LastRun, Placement};
+use super::{LastRun, Placement, Timelines};
+use crate::fast_map::FastMap;
 use crate::models::{
     transport_between, Activity, Loads, Resource, Task, TransitionMatrixCollection,
 };
@@ -39,28 +38,28 @@ pub(super) enum Joined {
 }
 
 /// The activity asking: what the dispatcher knows of it.
-pub(super) struct Asking<'a> {
+pub(super) struct Asking<'a, 'p> {
     pub(super) index: usize,
     pub(super) task: &'a Task,
     pub(super) activity: &'a Activity,
     /// The resources each of its requirements accepts, by position.
-    pub(super) pools: &'a [Vec<usize>],
+    pub(super) pools: &'p [Vec<usize>],
     /// Its own working time.
     pub(super) own: Option<&'a ResourceTimeline>,
     /// When its work is there, before any transport.
     pub(super) ready: i64,
-    pub(super) came_from: &'a [String],
+    pub(super) came_from: &'a [&'p str],
 }
 
 /// A load as it runs: where each of its activities is placed, by index, and the
 /// units each resource gives it, by position.
-pub(super) type Started = (Vec<(usize, Placement)>, Vec<(usize, i32)>);
+pub(super) type Started<'p> = (Vec<(usize, Placement<'p>)>, Vec<(usize, i32)>);
 
 /// A load being put together.
-pub(super) struct Load<'a> {
-    resources: &'a [Resource],
-    timelines: &'a HashMap<String, ResourceTimeline>,
-    position: &'a HashMap<&'a str, usize>,
+pub(super) struct Load<'a, 'p> {
+    resources: &'p [Resource],
+    timelines: &'a Timelines,
+    position: &'a FastMap<&'a str, usize>,
     matrices: &'a TransitionMatrixCollection,
     last_run: &'a LastRun,
     /// The resource that runs it, by position.
@@ -73,19 +72,19 @@ pub(super) struct Load<'a> {
     /// companion of that one is held once, however many activities join.
     held: Vec<(usize, i32)>,
     own: Vec<&'a ResourceTimeline>,
-    members: Vec<(usize, Placement)>,
+    members: Vec<(usize, Placement<'p>)>,
 }
 
-impl<'a> Load<'a> {
+impl<'a, 'p> Load<'a, 'p> {
     /// The load `placement` opens: `None` unless the activity runs on exactly
     /// one resource that runs loads and holds no other as a companion.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
-        first: &Asking<'a>,
-        placement: &Placement,
-        resources: &'a [Resource],
-        timelines: &'a HashMap<String, ResourceTimeline>,
-        position: &'a HashMap<&'a str, usize>,
+        first: &Asking<'a, 'p>,
+        placement: &Placement<'p>,
+        resources: &'p [Resource],
+        timelines: &'a Timelines,
+        position: &'a FastMap<&'a str, usize>,
         matrices: &'a TransitionMatrixCollection,
         last_run: &'a LastRun,
     ) -> Option<Self> {
@@ -106,7 +105,7 @@ impl<'a> Load<'a> {
             members: vec![(first.index, placement.clone())],
         };
         for (rid, _, usage) in &placement.selections {
-            hold(&mut load.held, position[rid.as_str()], *usage);
+            hold(&mut load.held, position[rid], *usage);
         }
         Some(load)
     }
@@ -115,16 +114,16 @@ impl<'a> Load<'a> {
     pub(super) fn runs_on(
         placement: &Placement,
         resources: &[Resource],
-        position: &HashMap<&str, usize>,
+        position: &FastMap<&str, usize>,
     ) -> Option<usize> {
         let mut with_loads = placement
             .selections
             .iter()
-            .map(|(rid, _, _)| position[rid.as_str()])
+            .map(|(rid, _, _)| position[rid])
             .filter(|&r| resources[r].loads.is_some());
         let on = with_loads.next()?;
         let alone = with_loads.all(|r| r == on);
-        (alone && !placement.companions.contains(&resources[on].id)).then_some(on)
+        (alone && !placement.companions.contains(&resources[on].id.as_str())).then_some(on)
     }
 
     pub(super) fn units(&self) -> i32 {
@@ -142,9 +141,9 @@ impl<'a> Load<'a> {
     /// Whether every resource in `held` is free, and every calendar in `own`
     /// open, for `span_ms` from the start of the load.
     fn fits(&self, held: &[(usize, i32)], own: &[&ResourceTimeline], span_ms: i64) -> bool {
-        held.iter().all(|&(r, units)| {
-            self.timelines[self.resources[r].id.as_str()].fits(self.start_ms, span_ms, units)
-        }) && own.iter().all(|own| own.fits(self.start_ms, span_ms, 1))
+        held.iter()
+            .all(|&(r, units)| self.timelines.ledgers[r].fits(self.start_ms, span_ms, units))
+            && own.iter().all(|own| own.fits(self.start_ms, span_ms, 1))
     }
 
     /// The time `activity` takes on `chosen`, and the setup on each of them.
@@ -170,7 +169,7 @@ impl<'a> Load<'a> {
 
     /// Takes the activity in, if it can start with the load and run as long.
     /// Of the other resources it needs it takes the first declared that are free.
-    pub(super) fn join(&mut self, asking: &Asking<'a>) -> Joined {
+    pub(super) fn join(&mut self, asking: &Asking<'a, 'p>) -> Joined {
         if self.rules.same_category && asking.task.category != self.category {
             return Joined::No;
         }
@@ -227,7 +226,7 @@ impl<'a> Load<'a> {
             .map(|&(r, _)| self.resources[r].id.as_str())
             .collect();
         let lookup = |id: &str| self.position.get(id).map(|&r| &self.resources[r]);
-        let from = asking.came_from.iter().map(String::as_str);
+        let from = asking.came_from.iter().copied();
         if asking.ready + transport_between(lookup, from, &ids) > self.start_ms {
             return Joined::No;
         }
@@ -261,8 +260,9 @@ impl<'a> Load<'a> {
         }
 
         companions.extend(self.companions_of(self.on).map(|(c, _)| c));
-        let id = |r: usize| self.resources[r].id.clone();
-        let mut selections: Vec<(String, i64, i32)> = chosen
+        let resources = self.resources;
+        let id = |r: usize| resources[r].id.as_str();
+        let mut selections: Vec<(&'p str, i64, i32)> = chosen
             .iter()
             .zip(setups)
             .map(|(&(r, usage), setup)| (id(r), setup, usage))
@@ -283,7 +283,7 @@ impl<'a> Load<'a> {
     }
 
     /// The companions of the resource at `r`, a unit each.
-    fn companions_of(&self, r: usize) -> impl Iterator<Item = (usize, i32)> + 'a {
+    fn companions_of(&self, r: usize) -> impl Iterator<Item = (usize, i32)> + use<'a, 'p> {
         let position = self.position;
         self.resources[r]
             .companions
@@ -293,7 +293,7 @@ impl<'a> Load<'a> {
 
     /// The activities in the load, each placed over its whole span, and what
     /// to book for them together.
-    pub(super) fn close(self) -> Started {
+    pub(super) fn close(self) -> Started<'p> {
         let end_ms = self.start_ms + self.span_ms;
         let mut members = self.members;
         for (_, placement) in &mut members {

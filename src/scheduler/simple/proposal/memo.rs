@@ -27,11 +27,10 @@
 //! offer of the same shape -- and neither the passes nor the versions are looked at
 //! ([`Memo::past_the_tail`]).
 
-use std::collections::HashMap;
-
 use super::books::Books;
 use super::{earliest_start_on, Among, Cheap, Start};
 use crate::models::{Activity, Resource};
+use crate::scheduler::simple::Timelines;
 use crate::scheduler::timeline::ResourceTimeline;
 
 /// One requirement as the memory holds it.
@@ -140,21 +139,14 @@ impl Memo {
     /// does not know how many passes lie behind its start, so `steps` is made to run out: the
     /// next ask that does not come from the tail begins afresh, which is the search from the
     /// ready time.
-    fn past_the_tail(
-        &mut self,
-        books: &mut Books,
-        timelines: &HashMap<String, ResourceTimeline>,
-        resources: &[Resource],
-        span: i64,
-        max_passes: usize,
-    ) -> Option<i64> {
+    fn past_the_tail(&mut self, books: &mut Books, span: i64, max_passes: usize) -> Option<i64> {
         if self.never || span <= 0 || self.wants.is_empty() {
             return None;
         }
         let mut start = self.from;
         let mut bookings = 0;
         for want in &self.wants {
-            let shape = books.read(want.shape?, timelines, resources);
+            let shape = books.read(want.shape?);
             if !shape.plain || shape.last_start > self.from {
                 return None;
             }
@@ -189,7 +181,7 @@ impl Cheap<'_> {
         cursor: usize,
         activity: &Activity,
         own: Option<&ResourceTimeline>,
-        timelines: &HashMap<String, ResourceTimeline>,
+        timelines: &Timelines,
         among: Among,
         books: &mut Books,
         ready: i64,
@@ -212,19 +204,12 @@ impl Cheap<'_> {
             },
         };
         loop {
-            if let Some(start) =
-                memo.past_the_tail(books, timelines, among.resources, span, self.max_passes)
-            {
+            if let Some(start) = memo.past_the_tail(books, span, self.max_passes) {
                 *slot = Some(memo);
                 return Start::At(start);
             }
-            if let Some(start) = self.go_on(
-                &mut memo,
-                activity,
-                timelines,
-                among.resources,
-                books.versions(),
-            ) {
+            if let Some(start) = self.go_on(&mut memo, activity, timelines, among.resources, books)
+            {
                 *slot = Some(memo);
                 return start;
             }
@@ -240,15 +225,37 @@ impl Cheap<'_> {
         }
     }
 
+    /// What [`start_remembering`](Self::start_remembering) would answer of `activity`, which
+    /// `memo` is of, after other bookings; `None` where that is not a start, or is not to be
+    /// had from the memory.
+    pub(in crate::scheduler::simple) fn start_again(
+        &self,
+        memo: &mut Memo,
+        activity: &Activity,
+        timelines: &Timelines,
+        resources: &[Resource],
+        books: &mut Books,
+    ) -> Option<i64> {
+        let d = activity.duration;
+        let span = d.setup_ms + d.process_ms + d.teardown_ms;
+        if let Some(start) = memo.past_the_tail(books, span, self.max_passes) {
+            return Some(start);
+        }
+        match self.go_on(memo, activity, timelines, resources, books)? {
+            Start::At(start) => Some(start),
+            _ => None,
+        }
+    }
+
     /// Goes on from where `memo` stands to the start of the offer; `None` when the passes
     /// would pass the bound.
     fn go_on(
         &self,
         memo: &mut Memo,
         activity: &Activity,
-        timelines: &HashMap<String, ResourceTimeline>,
+        timelines: &Timelines,
         resources: &[Resource],
-        versions: &[u32],
+        books: &mut Books,
     ) -> Option<Start> {
         if memo.never {
             return Some(Start::Never);
@@ -265,14 +272,31 @@ impl Cheap<'_> {
             }
             let mut t_next = t;
             for want in &mut memo.wants {
+                // Past the last of their bookings the resources that work round the clock say
+                // together when enough of them are free ([`Memo::past_the_tail`]).
+                if let Some(shape) = want.shape.filter(|_| span > 0) {
+                    let shape = books.read(shape);
+                    if shape.plain && shape.last_start <= t {
+                        t_next = t_next.max(shape.tail);
+                        continue;
+                    }
+                }
+                let versions = books.versions();
                 let usage = want.usage;
                 want.fits.retain_mut(|fit| {
                     if fit.version == versions[fit.position] && fit.at >= t {
                         return true;
                     }
                     let resource = &resources[fit.position];
-                    let found =
-                        earliest_start_on(resource, usage, t, span, activity.resumable, timelines);
+                    let found = earliest_start_on(
+                        fit.position,
+                        resource,
+                        usage,
+                        t,
+                        span,
+                        activity.resumable,
+                        timelines,
+                    );
                     match found {
                         Some(at) => {
                             fit.at = at;

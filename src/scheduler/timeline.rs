@@ -23,6 +23,8 @@
 //! resource-constrained project scheduling problem" — serial schedule
 //! generation scheme (SGS) resource feasibility check.
 
+use std::sync::Arc;
+
 use crate::models::{joint_resumable, Calendar, Resource, TimeWindow, WorkingTime};
 
 /// Booking ledger for one resource.
@@ -35,9 +37,10 @@ pub struct ResourceTimeline {
     /// Units that can be booked at once: the capacity, or 1 on a resource
     /// booked whole.
     at_once: i32,
-    calendar: Option<Calendar>,
+    /// Shared by the copies of the timeline, as `working` is: nothing changes either.
+    calendar: Option<Arc<Calendar>>,
     /// `calendar`, laid out to be searched.
-    working: Option<WorkingTime>,
+    working: Option<Arc<WorkingTime>>,
     /// Each booking and the units it takes, by start.
     bookings: Vec<(TimeWindow, i32)>,
     /// The latest end among `bookings[..=i]`.
@@ -59,8 +62,11 @@ impl ResourceTimeline {
                 None => resource.capacity.max(1),
             },
             capacity: resource.capacity.max(1),
-            calendar: resource.calendar.clone(),
-            working: resource.calendar.as_ref().map(WorkingTime::new),
+            calendar: resource.calendar.clone().map(Arc::new),
+            working: resource
+                .calendar
+                .as_ref()
+                .map(|c| Arc::new(WorkingTime::new(c))),
             bookings: Vec::new(),
             latest_end_to: Vec::new(),
             gapless: 0,
@@ -133,7 +139,7 @@ impl ResourceTimeline {
                 .earliest_fit(from_ms, work_ms, units)
                 .map(|t| (t, t + work_ms));
         }
-        let working: Vec<&WorkingTime> = self.working.iter().collect();
+        let working: Vec<&WorkingTime> = self.working.as_deref().into_iter().collect();
         let mut from = from_ms;
         loop {
             let (start, end) = joint_resumable(&working, from, work_ms)?;
@@ -167,12 +173,12 @@ impl ResourceTimeline {
 
     /// The working time of the resource's calendar, if it has one.
     pub(crate) fn working(&self) -> Option<&WorkingTime> {
-        self.working.as_ref()
+        self.working.as_deref()
     }
 
     /// The resource's calendar, if it has one.
     pub fn calendar(&self) -> Option<&Calendar> {
-        self.calendar.as_ref()
+        self.calendar.as_deref()
     }
 
     /// Whether `units` more fit over `[start_ms, end_ms)` (the units booked

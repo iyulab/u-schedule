@@ -17,9 +17,9 @@
 //! Anything else is [`Start::Declined`]: the caller places it in full. The equivalence with
 //! `place_activity` is pinned by the tests below, which compare the two on random ledgers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use super::{earliest_start_on, Among, SimpleScheduler, MAX_FIXED_POINT_ITERS};
+use super::{earliest_start_on, Among, SimpleScheduler, Timelines, MAX_FIXED_POINT_ITERS};
 use crate::models::{Activity, Resource, TransitionMatrixCollection};
 use crate::scheduler::timeline::ResourceTimeline;
 
@@ -74,8 +74,8 @@ impl<'a> Cheap<'a> {
 
     /// Whether work that last ran on `came_from` takes time to reach another resource, which
     /// [`start`](Self::start) does not know of: the offer has to be placed in full.
-    pub(super) fn moves_from(&self, came_from: &[String]) -> bool {
-        !self.movers.is_empty() && came_from.iter().any(|id| self.movers.contains(id.as_str()))
+    pub(super) fn moves_from(&self, came_from: &[&str]) -> bool {
+        !self.movers.is_empty() && came_from.iter().any(|id| self.movers.contains(id))
     }
 
     /// Whether `activity` is of the kind [`start`](Self::start) answers.
@@ -106,7 +106,7 @@ impl<'a> Cheap<'a> {
         &self,
         activity: &Activity,
         own: Option<&ResourceTimeline>,
-        timelines: &HashMap<String, ResourceTimeline>,
+        timelines: &Timelines,
         among: Among,
         ready: i64,
     ) -> Start {
@@ -130,7 +130,7 @@ impl<'a> Cheap<'a> {
                     continue;
                 }
                 let wanted = req.quantity as usize;
-                let fit_of = among.accepted(k).filter_map(|r| {
+                let fit_of = among.placed(k).filter_map(|(at, r)| {
                     let rid = r.id.as_str();
                     // What an earlier requirement of this activity takes of the resource adds.
                     let usage = req.usage
@@ -139,7 +139,8 @@ impl<'a> Cheap<'a> {
                             .filter(|(held, _)| *held == rid)
                             .map(|&(_, units)| units)
                             .sum::<i32>();
-                    let fit = earliest_start_on(r, usage, t, span, activity.resumable, timelines)?;
+                    let fit =
+                        earliest_start_on(at, r, usage, t, span, activity.resumable, timelines)?;
                     Some((fit, rid))
                 });
                 let fit = if wanted == 1 {
@@ -184,12 +185,15 @@ impl<'a> Cheap<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use crate::dispatching::{rules, RuleEngine};
     use crate::models::{
         ActivityDuration, Calendar, Overlap, ResourceRequirement, ResourceTiming, Split, Task,
         ViolationType,
     };
+    use crate::scheduler::simple::{Ends, Prepared};
     use crate::Problem;
 
     /// The pools of an activity, as the dispatcher finds them.
@@ -289,7 +293,7 @@ mod tests {
 
     /// A pool of machines and one of operators (some with calendars or capacity above one, some
     /// with companions), with bookings laid where each fits.
-    fn world(rng: &mut Lcg) -> (Vec<Resource>, HashMap<String, ResourceTimeline>) {
+    fn world(rng: &mut Lcg) -> (Vec<Resource>, Timelines) {
         let mut resources: Vec<Resource> = Vec::new();
         for (kind, count) in [("Machine", 1 + rng.below(6)), ("Operator", rng.below(3))] {
             for k in 0..count {
@@ -319,10 +323,7 @@ mod tests {
             }
         }
         link(rng, &mut resources);
-        let mut timelines: HashMap<String, ResourceTimeline> = resources
-            .iter()
-            .map(|r| (r.id.clone(), ResourceTimeline::new(r)))
-            .collect();
+        let mut timelines: Timelines = resources.iter().map(ResourceTimeline::new).collect();
         for r in &resources {
             for _ in 0..rng.below(8) {
                 let tl = timelines.get_mut(&r.id).expect("a timeline per resource");
@@ -367,7 +368,7 @@ mod tests {
     fn full_start(
         scheduler: &SimpleScheduler,
         activity: &Activity,
-        timelines: &HashMap<String, ResourceTimeline>,
+        timelines: &Timelines,
         resources: &[Resource],
         ready: i64,
     ) -> Option<i64> {
@@ -444,7 +445,7 @@ mod tests {
             for cap in [MAX_FIXED_POINT_ITERS, 3, 1] {
                 let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
                 let (resources, mut timelines) = world(&mut rng);
-                let mut books = Books::new(&resources);
+                let mut books = Books::new(&resources, &timelines);
                 let cheap = Cheap::new(&scheduler, &resources).with_max_passes(cap);
                 let mut offers: Vec<(Activity, i64, usize, Option<Memo>)> = (0..3)
                     .map(|_| (activity(&mut rng), rng.below(7_000) as i64, 0, None))
@@ -495,7 +496,7 @@ mod tests {
                             timeline.earliest_fit(rng.below(8_000) as i64, span, usage)
                         {
                             timeline.book(at, at + span, usage);
-                            books.booked(k);
+                            books.booked(k, timeline);
                         }
                     }
                 }
@@ -511,7 +512,7 @@ mod tests {
     /// Machines of one unit round the clock -- the kind the tail answers for -- booked the way a
     /// dispatcher books (starts never go back), and now and then one that breaks it: a booking
     /// of no length, two that start together.
-    fn plain_world(rng: &mut Lcg) -> (Vec<Resource>, HashMap<String, ResourceTimeline>) {
+    fn plain_world(rng: &mut Lcg) -> (Vec<Resource>, Timelines) {
         let mut resources: Vec<Resource> = Vec::new();
         for (kind, count) in [("Machine", 1 + rng.below(6)), ("Operator", rng.below(3))] {
             for k in 0..count {
@@ -519,10 +520,7 @@ mod tests {
             }
         }
         link(rng, &mut resources);
-        let mut timelines: HashMap<String, ResourceTimeline> = resources
-            .iter()
-            .map(|r| (r.id.clone(), ResourceTimeline::new(r)))
-            .collect();
+        let mut timelines: Timelines = resources.iter().map(ResourceTimeline::new).collect();
         for r in &resources {
             let tl = timelines.get_mut(&r.id).expect("a timeline per resource");
             let mut at = rng.below(500) as i64;
@@ -581,7 +579,7 @@ mod tests {
             for cap in [MAX_FIXED_POINT_ITERS, 5, 2, 1] {
                 let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
                 let (resources, mut timelines) = plain_world(&mut rng);
-                let mut books = Books::new(&resources);
+                let mut books = Books::new(&resources, &timelines);
                 let cheap = Cheap::new(&scheduler, &resources).with_max_passes(cap);
                 let mut offers: Vec<(Activity, i64, usize, Option<Memo>)> = (0..4)
                     .map(|_| (plain_activity(&mut rng), ready_of(&mut rng), 0, None))
@@ -635,7 +633,7 @@ mod tests {
                                 .map_or(frontier, |s| s.max(frontier)),
                         };
                         timeline.book(at, at + span, 1);
-                        books.booked(k);
+                        books.booked(k, timeline);
                     }
                 }
                 from_the_tail += books.from_the_tail;
@@ -669,11 +667,9 @@ mod tests {
                         (0..count).map(move |k| Resource::new(format!("{kind}{k}"), kind))
                     })
                     .collect();
-                let mut timelines: HashMap<String, ResourceTimeline> = resources
-                    .iter()
-                    .map(|r| (r.id.clone(), ResourceTimeline::new(r)))
-                    .collect();
-                let mut books = Books::new(&resources);
+                let mut timelines: Timelines =
+                    resources.iter().map(ResourceTimeline::new).collect();
+                let mut books = Books::new(&resources, &timelines);
                 let cheap = Cheap::new(&scheduler, &resources).with_max_passes(cap);
                 let mut offers: Vec<(Activity, i64, Option<Memo>)> = (0..3)
                     .map(|_| {
@@ -729,7 +725,7 @@ mod tests {
                                 .map_or(frontier, |s| s.max(frontier)),
                         };
                         timeline.book(at, at + span, 1);
-                        books.booked(k);
+                        books.booked(k, timeline);
                     }
                 }
                 from_the_tail += books.from_the_tail;
@@ -865,7 +861,7 @@ mod tests {
                 .best_of(&tasks, &candidates, &context)
                 .expect("a candidate");
             assert_eq!(
-                lowest_key(&keys, &candidates, &cursor),
+                lowest_key(&keys, candidates.iter().copied(), &cursor),
                 want,
                 "round {round}: keys {keys:?} cursor {cursor:?} candidates {candidates:?}"
             );
@@ -1066,6 +1062,85 @@ mod tests {
         }
     }
 
+    /// A kept start is looked up again only when it may be the next: the schedule is the one where
+    /// every start is looked up at each booking, in shifts too -- whether they last or run out --
+    /// and by key too. And what a search reads of it is what the schedule says.
+    #[test]
+    fn a_start_looked_up_late_decides_as_one_looked_up_at_once() {
+        let (mut compared, mut ran_out) = (0, 0);
+        for seed in 0..300u64 {
+            let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let (problem, matrix) = if seed % 3 == 0 {
+                let Some(any) = problem(&mut rng) else {
+                    continue;
+                };
+                any
+            } else {
+                let floor = factory(8 + rng.below(30) as usize, 2 + rng.below(5) as usize);
+                let shifts = 2 + rng.below(12) as i64;
+                let in_shifts = |r: &Resource| {
+                    let day = |calendar: Calendar, d: i64| {
+                        calendar.with_window(d * 9_000, d * 9_000 + 4_000)
+                    };
+                    let calendar = (0..shifts).fold(Calendar::new("shifts"), day);
+                    r.clone().with_calendar(calendar)
+                };
+                let resources = floor.resources().iter().map(|r| match r.id.as_bytes()[0] {
+                    b'W' if seed % 2 == 0 => r.clone(),
+                    _ => in_shifts(r),
+                });
+                let resources = resources.collect();
+                let problem = Problem::new(floor.tasks().to_vec(), resources);
+                (problem.expect("a valid problem"), false)
+            };
+            let keys: Vec<Vec<f64>> = problem
+                .tasks()
+                .iter()
+                .map(|t| {
+                    (0..t.activities.len())
+                        .map(|_| rng.below(50) as f64)
+                        .collect()
+                })
+                .collect();
+            for rule in 0..4 {
+                let scheduler = match rule {
+                    3 => dispatcher(0, matrix, false).with_decision_keys(keys.clone()),
+                    _ => dispatcher(rule, matrix, false),
+                };
+                let at_once = scheduler
+                    .clone()
+                    .without_offer_memos()
+                    .place_all(&problem, 0);
+                let late = scheduler.place_all(&problem, 0);
+                assert_eq!(
+                    format!("{late:?}"),
+                    format!("{at_once:?}"),
+                    "seed {seed} rule {rule}"
+                );
+                let prepared = Prepared::new(&problem);
+                let ends = scheduler.place_prepared(&prepared, 0, Ends::of(problem.tasks()));
+                let index = late.index();
+                let tardiness: i64 = problem
+                    .tasks()
+                    .iter()
+                    .filter_map(|t| Some(t.tardiness_ms(index.task_completion_time(&t.id)?)))
+                    .sum();
+                assert_eq!(ends.makespan_ms(), late.makespan_ms(), "seed {seed}");
+                assert_eq!(ends.tardiness_ms(), tardiness, "seed {seed}");
+                compared += 1;
+                let placed: std::collections::HashSet<&str> = late
+                    .assignments
+                    .iter()
+                    .map(|a| a.activity_id.as_str())
+                    .collect();
+                let activities: usize = problem.tasks().iter().map(|t| t.activities.len()).sum();
+                ran_out += usize::from(seed % 3 != 0 && placed.len() < activities);
+            }
+        }
+        assert!(compared > 1_000, "only {compared} compared");
+        assert!(ran_out > 40, "only {ran_out} ran out of shifts");
+    }
+
     /// How long the dispatcher takes on `n` tasks of one machine activity each, all released
     /// at once on a pool of `m` machines (every offer reads the same machine), with and without
     /// the cheap start. Slow, so only on request, and meant for `--release`:
@@ -1248,10 +1323,7 @@ mod tests {
             Resource::new("M0", "Machine"),
             Resource::new("M1", "Machine"),
         ];
-        let timelines: HashMap<String, ResourceTimeline> = r
-            .iter()
-            .map(|r| (r.id.clone(), ResourceTimeline::new(r)))
-            .collect();
+        let timelines: Timelines = r.iter().map(ResourceTimeline::new).collect();
         let base = || {
             Activity::new("A", "T", 0)
                 .with_process_time(100)
@@ -1317,8 +1389,8 @@ mod tests {
         let mut with_transport = r.clone();
         with_transport[0] = Resource::new("M0", "Machine").with_transport_to("M1", 5);
         let cheap = Cheap::new(&scheduler, &with_transport);
-        assert!(cheap.moves_from(&["M0".to_string()]));
-        assert!(!cheap.moves_from(&["M1".to_string()]));
+        assert!(cheap.moves_from(&["M0"]));
+        assert!(!cheap.moves_from(&["M1"]));
         assert!(!cheap.moves_from(&[]));
         // An activity that may run on a resource with a transition matrix, and only that.
         let matrices = crate::models::TransitionMatrixCollection::new()
@@ -1347,8 +1419,7 @@ mod tests {
         let short =
             Resource::new("S0", "Short").with_calendar(Calendar::new("c").with_window(0, 50));
         let rs = vec![short.clone()];
-        let tls: HashMap<String, ResourceTimeline> =
-            [(short.id.clone(), ResourceTimeline::new(&short))].into();
+        let tls: Timelines = [ResourceTimeline::new(&short)].into_iter().collect();
         let a = Activity::new("A", "T", 0)
             .with_process_time(100)
             .with_requirement(ResourceRequirement::new("Short"));
