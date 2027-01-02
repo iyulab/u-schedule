@@ -639,6 +639,8 @@ impl SimpleScheduler {
                             record.time_only(i, task, cursor[i], (start, end));
                             ready[i] = end;
                             end_ms = Some(end);
+                        } else {
+                            record.left_out();
                         }
                         previous[i] = span;
                         settled.insert(&activity.id, end_ms);
@@ -676,6 +678,7 @@ impl SimpleScheduler {
                                 break;
                             }
                             Start::Never => {
+                                record.left_out();
                                 previous[i] = None;
                                 settled.insert(&activity.id, None);
                                 cursor[i] += 1;
@@ -706,6 +709,7 @@ impl SimpleScheduler {
                         }
                         // 충족 불가 — feasibility 검사가 RequirementUnfilled로 보고
                         None => {
+                            record.left_out();
                             previous[i] = None;
                             settled.insert(&activity.id, None);
                             cursor[i] += 1;
@@ -1730,6 +1734,8 @@ pub(crate) trait Record {
     );
     /// The `i`-th task's activity at `step`, which holds no resource.
     fn time_only(&mut self, i: usize, task: &Task, step: usize, span: (i64, i64));
+    /// An activity that nothing it needs ever has room for is left out.
+    fn left_out(&mut self) {}
 }
 
 impl Record for Schedule {
@@ -1774,6 +1780,8 @@ pub(crate) struct Ends<'a> {
     of_task: Vec<Option<i64>>,
     /// The latest of all, an external booking's included.
     latest: Option<i64>,
+    /// Whether an activity found no place.
+    left_out: bool,
 }
 
 impl<'a> Ends<'a> {
@@ -1782,6 +1790,7 @@ impl<'a> Ends<'a> {
             tasks,
             of_task: vec![None; tasks.len()],
             latest: None,
+            left_out: false,
         }
     }
 
@@ -1819,6 +1828,10 @@ impl Record for Ends<'_> {
 
     fn time_only(&mut self, i: usize, _: &Task, _: usize, (_, end): (i64, i64)) {
         self.ends(Some(i), end);
+    }
+
+    fn left_out(&mut self) {
+        self.left_out = true;
     }
 }
 
@@ -1900,6 +1913,55 @@ impl<'a> Prepared<'a> {
             open_end: OpenEnd::of(unbooked.ledgers.iter()),
             unbooked,
         }
+    }
+}
+
+/// A problem of its own, for placing by key again and again: as numbers where that is enough
+/// (a fraction of the problem's memory), and whole where it is not.
+pub(super) enum Laid {
+    Plain(Plain),
+    Whole(Box<Problem>),
+}
+
+impl Laid {
+    /// For `scheduler`, whose pins and setups take the whole problem.
+    pub(super) fn of(problem: Problem, scheduler: &SimpleScheduler) -> Self {
+        if !(scheduler.fixed.is_empty() && scheduler.transition_matrices.is_empty()) {
+            return Self::Whole(Box::new(problem));
+        }
+        let position: FastMap<&str, usize> = (problem.resources().iter().enumerate())
+            .map(|(k, r)| (r.id.as_str(), k))
+            .collect();
+        match Plain::of(problem.tasks(), problem.resources(), &position) {
+            Some(plain) => Self::Plain(plain),
+            None => Self::Whole(Box::new(problem)),
+        }
+    }
+
+    /// The total tardiness of the problem placed by `keys`, by the deadlines of `tasks` (its own
+    /// but for their times and deadlines); `None` if an activity found no place, as the
+    /// lateness of what is left out is not known.
+    pub(super) fn tardiness_ms(
+        &self,
+        tasks: &[Task],
+        scheduler: &SimpleScheduler,
+        keys: &[Vec<f64>],
+        start_ms: i64,
+    ) -> Option<i64> {
+        let of_task = match self {
+            Self::Plain(plain) => plain.place(tasks, keys, start_ms)?.of_task,
+            Self::Whole(problem) => {
+                let by_key = scheduler.clone().with_decision_keys(keys.to_vec());
+                let ends = Ends::of(problem.tasks());
+                let ends = by_key.place_prepared(&Prepared::new(problem), start_ms, ends);
+                if ends.left_out {
+                    return None;
+                }
+                ends.of_task
+            }
+        };
+        let late = |(task, end): (&Task, &Option<i64>)| end.map_or(0, |end| task.tardiness_ms(end));
+        Some(tasks.iter().zip(&of_task).map(late).sum())
     }
 }
 

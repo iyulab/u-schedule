@@ -348,7 +348,7 @@ fn loads_of(problem: &Problem) -> BTreeMap<String, Loads> {
 }
 
 /// Whether two problems have the same tasks and activities in the same order.
-fn same_work(a: &Problem, b: &Problem) -> bool {
+pub(super) fn same_work(a: &Problem, b: &Problem) -> bool {
     let ids = |t: &Task| {
         t.activities
             .iter()
