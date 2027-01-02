@@ -8,6 +8,8 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+## [0.45.0] - 2027-01-02
+
 ### Added
 
 - `MoveSearch`: searches an order of dispatching that holds up when the times vary, by moving a few tasks at a time in a ranking by slack.

@@ -335,7 +335,7 @@ and does not search how loads are filled; `DispatchSearch::search_across` does b
 
 ```toml
 [dependencies]
-u-schedule = "0.44"
+u-schedule = "0.45"
 ```
 
 ```rust
