@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use u_metaheur::brkga::{BrkgaConfig, BrkgaDecoder, BrkgaRunner};
 use u_metaheur::{ConfigError, Deadline, StopReason};
 
-use super::simple::{Ends, Prepared};
+use super::simple::Prepared;
 use super::SimpleScheduler;
 use crate::models::{Loads, Schedule, Task};
 use crate::Problem;
@@ -332,7 +332,7 @@ fn mean_cost(
     tardiness_weight: f64,
 ) -> f64 {
     let of = |p: &Prepared| {
-        let ends = scheduler.place_prepared(p, start_time_ms, Ends::of(p.tasks()));
+        let ends = scheduler.ends(p, start_time_ms);
         weigh(ends.makespan_ms(), ends.tardiness_ms(), tardiness_weight)
     };
     problems.iter().map(of).sum::<f64>() / problems.len() as f64
@@ -348,7 +348,7 @@ fn loads_of(problem: &Problem) -> BTreeMap<String, Loads> {
 }
 
 /// Whether two problems have the same tasks and activities in the same order.
-fn same_work(a: &Problem, b: &Problem) -> bool {
+pub(super) fn same_work(a: &Problem, b: &Problem) -> bool {
     let ids = |t: &Task| {
         t.activities
             .iter()
@@ -418,6 +418,9 @@ impl Filled {
 
 struct Decoder<'a> {
     search: &'a DispatchSearch,
+    /// The scheduler without its rules, which the keys stand in for: an order of many
+    /// activities is not copied for each chromosome.
+    bare: SimpleScheduler,
     /// What a chromosome is judged on: its mean cost over these.
     problems: Vec<Prepared<'a>>,
     start_time_ms: i64,
@@ -509,6 +512,7 @@ impl<'a> Decoder<'a> {
             filled,
             given: loads.clone(),
             search,
+            bare: search.scheduler.clone().with_decision_keys(Vec::new()),
             problems: problems.iter().map(Prepared::new).collect(),
             start_time_ms,
             tasks,
@@ -559,7 +563,7 @@ impl<'a> Decoder<'a> {
     /// the base order by as much, earlier below [`IN_PLACE`] and later above.
     fn scheduler(&self, keys: &[f64]) -> SimpleScheduler {
         let by_task = self.places(keys);
-        let scheduler = self.search.scheduler.clone().with_decision_keys(by_task);
+        let scheduler = self.bare.clone().with_decision_keys(by_task);
         if self.filled.is_empty() {
             return scheduler;
         }
@@ -1346,16 +1350,19 @@ mod tests {
     #[test]
     fn a_limit_spent_by_dispatching_ends_the_search_there() {
         let problem = crowded(300);
-        let started = std::time::Instant::now();
-        let alone = SimpleScheduler::new().schedule(&problem, 0);
-        let dispatching = started.elapsed();
+        // The quickest of several: what else the machine does at the moment only adds to one.
+        fn quickest<T>(of: impl Fn() -> T) -> (T, std::time::Duration) {
+            let timed = || {
+                let started = std::time::Instant::now();
+                (of(), started.elapsed())
+            };
+            (0..9).map(|_| timed()).min_by_key(|t| t.1).expect("nine")
+        }
+        let (alone, dispatching) = quickest(|| SimpleScheduler::new().schedule(&problem, 0));
         assert_eq!(alone.assignments.len(), 300);
 
-        let started = std::time::Instant::now();
-        let found = DispatchSearch::new(SimpleScheduler::new(), config().with_time_limit_ms(1))
-            .search(&problem, 0)
-            .expect("a valid search");
-        let searched = started.elapsed();
+        let search = DispatchSearch::new(SimpleScheduler::new(), config().with_time_limit_ms(1));
+        let (found, searched) = quickest(|| search.search(&problem, 0).expect("a valid search"));
         assert_eq!(found.stop_reason, StopReason::TimeLimit);
         assert_eq!(found.generations, 0);
         assert_eq!(found.cost, found.dispatching_cost);

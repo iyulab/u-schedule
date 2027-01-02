@@ -8,11 +8,22 @@ Maintained from 0.2.3 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Added
+
+- `MoveSearch`: searches an order of dispatching that holds up when the times vary, by moving a few tasks at a time in a ranking by slack.
+  A move is judged on scenarios of the same work and dropped as soon as it looks worse; the choice between runs is made on scenarios
+  kept back. The `Ranking` it returns can begin the next search of the same work, and the `order` is what
+  `SimpleScheduler::with_decision_order` follows. An order that leaves an activity without a place is worse than a late one, and the
+  result counts the scenarios in which that happens (`MoveResult::left_out`).
+
 ### Changed
 
 - `DispatchSearch` and `SimpleScheduler` place a schedule about twice as fast, and decide the same. Over jobs of six steps on ten machines a
   search tries 1.9 to 2.6 times as many schedules in the same time (`examples/dispatch_speed.rs`). A search looks a problem up once, not
   once per schedule, keeps only the ends its cost is made of, and asks an activity again only when it may be the next to start.
+- `DispatchSearch` places a schedule another four to eight times as fast where every activity takes one unit of one resource of capacity 1,
+  on or off a calendar, and nothing else is asked of it: no setups by sequence, transport, companions, pins, loads, overlaps or splits. It
+  then works on a few numbers for each task, and decides the same. Other problems are placed as before.
 
 ### Fixed
 

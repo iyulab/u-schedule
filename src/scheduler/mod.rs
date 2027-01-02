@@ -19,12 +19,14 @@
 
 pub mod feasibility;
 mod kpi;
+mod moves;
 mod search;
 mod simple;
 pub mod timeline;
 
 pub use feasibility::{annotate_schedule, check_schedule, FeasibilityInput};
 pub use kpi::ScheduleKpi;
+pub use moves::{MoveResult, MoveSearch, Ranking};
 pub use search::{DispatchSearch, DispatchSearchResult, ScenarioSearchResult};
 pub use simple::{ScheduleRequest, SimpleScheduler};
 pub use timeline::ResourceTimeline;

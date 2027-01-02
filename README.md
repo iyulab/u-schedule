@@ -289,6 +289,46 @@ A wait between two steps (a cure, a cooling) that has begun must not start over 
 state it as a lag of the next step (`Activity::with_predecessor_lag`), or, when it is an activity that
 holds no resource, pin it with the rest.
 
+### Searching by moves
+
+`MoveSearch` searches such an order for the least total tardiness in small steps. It ranks the activities by
+slack — the deadline less a multiple of the work left — plus a number of ms for each task, and changes a few of
+those numbers at a time. A move is placed in one scenario after another and dropped once it looks worse than
+what it would replace (Birattari et al. 2002), so most of the time goes to moves that may be kept.
+
+```rust
+use u_schedule::models::{Activity, Resource, ResourceRequirement, Task};
+use u_schedule::scheduler::{MoveSearch, SimpleScheduler};
+use u_schedule::Problem;
+
+let job = |id: &str, ms: i64, due: i64| {
+    Task::new(id).with_deadline(due).with_activity(
+        Activity::new(format!("{id}-op"), id, 0)
+            .with_process_time(ms)
+            .with_requirement(ResourceRequirement::new("Machine")),
+    )
+};
+// The same work, with the times of scenario `k`.
+let shop = |k: i64| {
+    Problem::new(
+        vec![job("A", 900 + 10 * (k % 7), 1_000), job("B", 100 + 10 * (k % 3), 1_050), job("C", 200, 1_300)],
+        vec![Resource::new("M", "Machine")],
+    )
+    .expect("valid input")
+};
+let found = MoveSearch::new(SimpleScheduler::new(), 2_000, 500.0) // schedules placed, ms moved at most
+    .search_across(&shop(0), (1..33).map(shop), (100..116).map(shop), 0, &[])
+    .expect("a valid search");
+assert_eq!(found.left_out, 0);
+let plan = SimpleScheduler::new().with_decision_order(found.order).schedule(&shop(0), 0);
+assert!(plan.is_valid());
+```
+
+The second set of scenarios is kept back from the moves: where to begin and which run to hand out are decided on
+it, and `cost` is the mean there. Hand `found.ranking` to the next search of the same work (the numbers of the
+tasks that are still open, in the new problem's order) and it starts from there. It decides by tardiness alone
+and does not search how loads are filled; `DispatchSearch::search_across` does both.
+
 ## Quick Start
 
 ```toml

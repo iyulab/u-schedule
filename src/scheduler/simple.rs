@@ -61,9 +61,11 @@ use crate::models::{
 use crate::Problem;
 
 mod loads;
+mod plain;
 mod proposal;
 
 use loads::{Asking, Hold, Joined, Load};
+use plain::Plain;
 use proposal::{Books, Cheap, Memo, Start};
 
 /// Safety bound for the serial-SGS fixed-point search.
@@ -363,6 +365,20 @@ impl SimpleScheduler {
         self.place_prepared(&Prepared::new(problem), start_time_ms, Schedule::new())
     }
 
+    /// When the work of a problem looked up already ends: as [`place_prepared`](Self::place_prepared)
+    /// places it, but by numbers alone where nothing else is needed ([`Plain`]).
+    pub(crate) fn ends<'p>(&'p self, prepared: &'p Prepared<'p>, start_time_ms: i64) -> Ends<'p> {
+        let tasks = prepared.tasks;
+        let plain = (prepared.plain.as_ref())
+            .filter(|_| self.fixed.is_empty() && self.transition_matrices.is_empty());
+        let ends = plain.and_then(|plain| match &self.rules {
+            Rules::Keys(keys) => plain.place(tasks, keys, start_time_ms),
+            Rules::Order(places) => plain.place(tasks, &keys_of(tasks, places), start_time_ms),
+            _ => None,
+        });
+        ends.unwrap_or_else(|| self.place_prepared(prepared, start_time_ms, Ends::of(tasks)))
+    }
+
     /// [`place_all`](Self::place_all) of a problem looked up already: what a search that places
     /// the same problem many times calls.
     pub(crate) fn place_prepared<'p, R: Record>(
@@ -381,6 +397,7 @@ impl SimpleScheduler {
             start_reads,
             unbooked,
             open_end,
+            plain: _,
         } = prepared;
         let (tasks, resources) = (*tasks, *resources);
         let start_reads = start_reads.as_deref().unwrap_or(eligible);
@@ -469,18 +486,7 @@ impl SimpleScheduler {
         };
         // An order of activity ids is one key per activity, looked up once.
         let ordered: Option<Vec<Vec<f64>>> = match &self.rules {
-            Rules::Order(places) => Some(
-                tasks
-                    .iter()
-                    .map(|task| {
-                        let place = |a: &Activity| places.get(&a.id).map(|&p| p as f64);
-                        task.activities
-                            .iter()
-                            .map(|a| place(a).unwrap_or(f64::INFINITY))
-                            .collect()
-                    })
-                    .collect(),
-            ),
+            Rules::Order(places) => Some(keys_of(tasks, places)),
             _ => None,
         };
         let keys = match &self.rules {
@@ -633,6 +639,8 @@ impl SimpleScheduler {
                             record.time_only(i, task, cursor[i], (start, end));
                             ready[i] = end;
                             end_ms = Some(end);
+                        } else {
+                            record.left_out();
                         }
                         previous[i] = span;
                         settled.insert(&activity.id, end_ms);
@@ -670,6 +678,7 @@ impl SimpleScheduler {
                                 break;
                             }
                             Start::Never => {
+                                record.left_out();
                                 previous[i] = None;
                                 settled.insert(&activity.id, None);
                                 cursor[i] += 1;
@@ -700,6 +709,7 @@ impl SimpleScheduler {
                         }
                         // 충족 불가 — feasibility 검사가 RequirementUnfilled로 보고
                         None => {
+                            record.left_out();
                             previous[i] = None;
                             settled.insert(&activity.id, None);
                             cursor[i] += 1;
@@ -1724,6 +1734,8 @@ pub(crate) trait Record {
     );
     /// The `i`-th task's activity at `step`, which holds no resource.
     fn time_only(&mut self, i: usize, task: &Task, step: usize, span: (i64, i64));
+    /// An activity that nothing it needs ever has room for is left out.
+    fn left_out(&mut self) {}
 }
 
 impl Record for Schedule {
@@ -1768,6 +1780,8 @@ pub(crate) struct Ends<'a> {
     of_task: Vec<Option<i64>>,
     /// The latest of all, an external booking's included.
     latest: Option<i64>,
+    /// Whether an activity found no place.
+    left_out: bool,
 }
 
 impl<'a> Ends<'a> {
@@ -1776,6 +1790,7 @@ impl<'a> Ends<'a> {
             tasks,
             of_task: vec![None; tasks.len()],
             latest: None,
+            left_out: false,
         }
     }
 
@@ -1814,6 +1829,10 @@ impl Record for Ends<'_> {
     fn time_only(&mut self, i: usize, _: &Task, _: usize, (_, end): (i64, i64)) {
         self.ends(Some(i), end);
     }
+
+    fn left_out(&mut self) {
+        self.left_out = true;
+    }
 }
 
 /// What placing a problem looks up in it, found once however many times it is placed.
@@ -1835,6 +1854,8 @@ pub(crate) struct Prepared<'a> {
     /// Every resource's ledger before anything is booked.
     unbooked: Timelines,
     open_end: OpenEnd,
+    /// The problem laid out for placing by key alone, where it can be.
+    plain: Option<Plain>,
 }
 
 impl<'a> Prepared<'a> {
@@ -1877,6 +1898,7 @@ impl<'a> Prepared<'a> {
         });
         let unbooked = Timelines::of(resources);
         Self {
+            plain: Plain::of(tasks, resources, &position),
             tasks,
             resources,
             own: tasks
@@ -1892,11 +1914,64 @@ impl<'a> Prepared<'a> {
             unbooked,
         }
     }
+}
 
-    /// The tasks placed.
-    pub(crate) fn tasks(&self) -> &'a [Task] {
-        self.tasks
+/// A problem of its own, for placing by key again and again: as numbers where that is enough
+/// (a fraction of the problem's memory), and whole where it is not.
+pub(super) enum Laid {
+    Plain(Plain),
+    Whole(Box<Problem>),
+}
+
+impl Laid {
+    /// For `scheduler`, whose pins and setups take the whole problem.
+    pub(super) fn of(problem: Problem, scheduler: &SimpleScheduler) -> Self {
+        if !(scheduler.fixed.is_empty() && scheduler.transition_matrices.is_empty()) {
+            return Self::Whole(Box::new(problem));
+        }
+        let position: FastMap<&str, usize> = (problem.resources().iter().enumerate())
+            .map(|(k, r)| (r.id.as_str(), k))
+            .collect();
+        match Plain::of(problem.tasks(), problem.resources(), &position) {
+            Some(plain) => Self::Plain(plain),
+            None => Self::Whole(Box::new(problem)),
+        }
     }
+
+    /// The total tardiness of the problem placed by `keys`, by the deadlines of `tasks` (its own
+    /// but for their times and deadlines); `None` if an activity found no place, as the
+    /// lateness of what is left out is not known.
+    pub(super) fn tardiness_ms(
+        &self,
+        tasks: &[Task],
+        scheduler: &SimpleScheduler,
+        keys: &[Vec<f64>],
+        start_ms: i64,
+    ) -> Option<i64> {
+        let of_task = match self {
+            Self::Plain(plain) => plain.place(tasks, keys, start_ms)?.of_task,
+            Self::Whole(problem) => {
+                let by_key = scheduler.clone().with_decision_keys(keys.to_vec());
+                let ends = Ends::of(problem.tasks());
+                let ends = by_key.place_prepared(&Prepared::new(problem), start_ms, ends);
+                if ends.left_out {
+                    return None;
+                }
+                ends.of_task
+            }
+        };
+        let late = |(task, end): (&Task, &Option<i64>)| end.map_or(0, |end| task.tardiness_ms(end));
+        Some(tasks.iter().zip(&of_task).map(late).sum())
+    }
+}
+
+/// An order of activity ids as one key per activity: its place, and last of all where it has none.
+fn keys_of(tasks: &[Task], places: &HashMap<String, usize>) -> Vec<Vec<f64>> {
+    let key = |a: &Activity| places.get(&a.id).map_or(f64::INFINITY, |&p| p as f64);
+    tasks
+        .iter()
+        .map(|task| task.activities.iter().map(key).collect())
+        .collect()
 }
 
 /// The candidate with the lowest key for the activity it would start next (`cursor[task]`):
