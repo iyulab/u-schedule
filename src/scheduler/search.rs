@@ -1350,16 +1350,19 @@ mod tests {
     #[test]
     fn a_limit_spent_by_dispatching_ends_the_search_there() {
         let problem = crowded(300);
-        let started = std::time::Instant::now();
-        let alone = SimpleScheduler::new().schedule(&problem, 0);
-        let dispatching = started.elapsed();
+        // The quickest of several: what else the machine does at the moment only adds to one.
+        fn quickest<T>(of: impl Fn() -> T) -> (T, std::time::Duration) {
+            let timed = || {
+                let started = std::time::Instant::now();
+                (of(), started.elapsed())
+            };
+            (0..9).map(|_| timed()).min_by_key(|t| t.1).expect("nine")
+        }
+        let (alone, dispatching) = quickest(|| SimpleScheduler::new().schedule(&problem, 0));
         assert_eq!(alone.assignments.len(), 300);
 
-        let started = std::time::Instant::now();
-        let found = DispatchSearch::new(SimpleScheduler::new(), config().with_time_limit_ms(1))
-            .search(&problem, 0)
-            .expect("a valid search");
-        let searched = started.elapsed();
+        let search = DispatchSearch::new(SimpleScheduler::new(), config().with_time_limit_ms(1));
+        let (found, searched) = quickest(|| search.search(&problem, 0).expect("a valid search"));
         assert_eq!(found.stop_reason, StopReason::TimeLimit);
         assert_eq!(found.generations, 0);
         assert_eq!(found.cost, found.dispatching_cost);
